@@ -31,7 +31,7 @@ Passing only `__Secure-1PSID` and `__Secure-1PSIDTS` fails multi-account Gemini 
 
 ## Why This Works
 
-Copying `-wal`/`-shm` preserves uncommitted browser cookie rotations, excluding `__Host-*` avoids jar domain-matching rejections, and loading the full `google.com` jar satisfies Google's multi-account session checks.
+Copying `-wal`/`-shm` preserves uncommitted browser cookie rotations, excluding `__Host-*` avoids jar domain-matching rejections, and loading the full `google.com` jar satisfies Google's multi-account session checks. See also [Reload Cookies into a Fresh AsyncSession on Auth Failure](./curl-cffi-cookie-rotation-session-reload.md).
 
 ## Prevention
 
