@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "geminiweb2api"
+version = "0.1.0"
+description = "Standalone OpenAI-compatible HTTP API, MCP server, and CLI for Gemini Web (multi-account, Chat & Tasks, incremental streaming)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+keywords = ["gemini", "openai-compatible", "mcp", "proxy", "cli", "streaming"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "curl-cffi>=0.10.0",
+    "fastapi>=0.115.0",
+    "mcp>=1.2.0",
+    "pydantic>=2.0.0",
+    "questionary>=2.0.0",
+    "rich>=13.0.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/segfawlt/geminiweb2api"
+Repository = "https://github.com/segfawlt/geminiweb2api"
+
+[project.scripts]
+geminiweb2api = "geminiweb2api.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/geminiweb2api"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

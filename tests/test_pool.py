@@ -1,0 +1,59 @@
+"""Unit tests for geminiweb2api.pool."""
+
+from pathlib import Path
+
+import pytest
+
+from geminiweb2api.pool import AccountPool, PoolEntry
+
+
+def test_default_pool_and_round_trip(tmp_path: Path) -> None:
+    pool_file = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=4, config_path=pool_file)
+
+    assert pool.active_id == "u4"
+    assert pool.strategy == "single"
+    assert pool.select().account == 4
+
+    pool.add_entry(account=2, label="school")
+    pool.save()
+
+    reloaded = AccountPool.load(default_account=4, config_path=pool_file)
+    assert [e.id for e in reloaded.entries] == ["u4", "school-u2"]
+    assert reloaded.select(override_account=2).id == "school-u2"
+
+
+def test_round_robin_and_toggle(tmp_path: Path) -> None:
+    pool = AccountPool(
+        entries=[
+            PoolEntry(id="u4", account=4, enabled=True),
+            PoolEntry(id="u2", account=2, enabled=True),
+            PoolEntry(id="u0", account=0, enabled=False),
+        ],
+        active_id="u4",
+        strategy="round_robin",
+        config_path=tmp_path / "pool.json",
+    )
+
+    picks = [pool.select().id for _ in range(4)]
+    assert picks == ["u4", "u2", "u4", "u2"]
+
+    pool.toggle_entry("u2")
+    assert [pool.select().id for _ in range(2)] == ["u4", "u4"]
+
+
+def test_remove_entry_guards_last_and_updates_active(tmp_path: Path) -> None:
+    pool = AccountPool(
+        entries=[
+            PoolEntry(id="u4", account=4, enabled=True),
+            PoolEntry(id="u2", account=2, enabled=True),
+        ],
+        active_id="u4",
+        config_path=tmp_path / "pool.json",
+    )
+
+    pool.remove_entry("u4")
+    assert pool.active_id == "u2"
+
+    with pytest.raises(ValueError, match="last remaining"):
+        pool.remove_entry("u2")

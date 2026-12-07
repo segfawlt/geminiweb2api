@@ -1,0 +1,127 @@
+"""Tests for the arrow-key interactive menu in geminiweb2api.interactive."""
+
+import asyncio
+import json
+import urllib.request
+from pathlib import Path
+
+from rich.console import Console
+
+from geminiweb2api.interactive import InteractiveSession, QuestionaryPrompter
+from geminiweb2api.pool import AccountPool
+
+
+class ScriptedPrompter:
+    """Deterministic Prompter stub driving select/checkbox/text/wait_enter steps."""
+
+    def __init__(self, actions: list[tuple[str, object]]) -> None:
+        self._actions = iter(actions)
+
+    def _next(self, expected_kind: str):
+        kind, val = next(self._actions)
+        assert kind == expected_kind, f"Expected prompt {expected_kind!r}, got {kind!r}"
+        return val
+
+    async def select(self, message: str, choices: list[tuple[str, str]]) -> str | None:
+        val = self._next("select")
+        valid = {v for _lbl, v in choices}
+        assert val in valid, f"{val!r} not in available choices {valid}"
+        return val
+
+    async def checkbox(
+        self, message: str, choices: list[tuple[str, str, bool]]
+    ) -> list[str] | None:
+        return self._next("checkbox")
+
+    async def text(self, message: str, default: str = "") -> str | None:
+        return self._next("text")
+
+    async def wait_back(self, message: str = "") -> None:
+        self._next("wait_back")
+
+
+def test_questionary_prompter_instantiates() -> None:
+    p = QuestionaryPrompter()
+    assert hasattr(p, "select") and hasattr(p, "checkbox") and hasattr(p, "text")
+
+
+def test_interactive_arrow_menu_clears_and_updates_pool(tmp_path: Path) -> None:
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=4, config_path=pool_path)
+    console = Console(quiet=True)
+    clear_calls = 0
+    orig_clear = console.clear
+
+    def counted_clear(*args, **kwargs):
+        nonlocal clear_calls
+        clear_calls += 1
+        return orig_clear(*args, **kwargs)
+
+    console.clear = counted_clear  # type: ignore[method-assign]
+
+    prompter = ScriptedPrompter(
+        [
+            ("select", "strategy"),  # toggle strategy -> round_robin
+            ("select", "pool"),  # enter pool submenu
+            ("select", "add"),  # add account
+            ("text", "2"),  # /u/2
+            ("text", "work"),  # label
+            ("text", ""),  # default cookies
+            ("select", "toggle"),  # checkbox toggle
+            ("checkbox", None),  # cancel without saving (Esc)
+            ("select", "back"),  # back to main menu
+            ("select", "switch"),  # enter switch menu
+            ("select", "work-u2"),  # activate work-u2
+            ("select", "quit"),  # quit
+        ]
+    )
+
+    session = InteractiveSession(
+        pool=pool,
+        auto_start=False,
+        prompter=prompter,
+        console=console,
+    )
+    rc = asyncio.run(session.run())
+    assert rc == 0
+    assert clear_calls >= 6
+
+    reloaded = AccountPool.load(default_account=4, config_path=pool_path)
+    assert reloaded.strategy == "round_robin"
+    assert reloaded.active_id == "work-u2"
+    assert [e.id for e in reloaded.entries] == ["u4", "work-u2"]
+
+
+def test_interactive_autostart_serves_and_exits_cleanly(tmp_path: Path) -> None:
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=4, config_path=pool_path)
+
+    class ServerCheckPrompter(ScriptedPrompter):
+        def __init__(self) -> None:
+            super().__init__([("select", "quit")])
+            self.pool_resp: dict = {}
+
+        async def select(self, message: str, choices: list[tuple[str, str]]) -> str | None:
+            def _fetch() -> dict:
+                with urllib.request.urlopen("http://127.0.0.1:18790/v1/pool", timeout=5) as r:
+                    return json.loads(r.read().decode())
+
+            self.pool_resp = await asyncio.to_thread(_fetch)
+            return await super().select(message, choices)
+
+    async def _run() -> None:
+        prompter = ServerCheckPrompter()
+        session = InteractiveSession(
+            host="127.0.0.1",
+            port=18790,
+            pool=pool,
+            auto_start=True,
+            prompter=prompter,
+            console=Console(quiet=True),
+        )
+        rc = await session.run()
+        assert rc == 0
+        assert prompter.pool_resp["active_id"] == "u4"
+        assert not session._server_running()
+
+    asyncio.run(_run())
