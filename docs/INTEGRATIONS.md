@@ -33,9 +33,9 @@ Add `geminiweb2api` under `provider` in `~/.config/opencode/opencode.json` (or p
         "apiKey": "unused"
       },
       "models": {
-        "carbon:tasks": { "name": "Gemini Carbon (Tasks)" },
-        "carbon": { "name": "Gemini Carbon (Chat)" },
-        "neon": { "name": "Gemini Neon (Chat)" },
+        "carbon:tasks": { "name": "Gemini 4 Carbon (Tasks)" },
+        "carbon": { "name": "Gemini 4 Carbon (Chat)" },
+        "neon": { "name": "Gemini 4 Neon (Chat)" },
         "4-hydrogen": { "name": "Gemini 4 Hydrogen (Chat)" }
       }
     }

@@ -95,12 +95,13 @@ class GeminiWebClient:
     ) -> creq.AsyncSession:
         key, c_file, c_db = self._source_key(cookies_file, cookies_db)
         async with self._global_lock:
+            if reload_cookies and key in self._sessions:
+                old = self._sessions.pop(key)
+                await old.close()
             if key not in self._sessions:
                 sess = creq.AsyncSession(impersonate="chrome")
                 sess.cookies = load_google_cookies(cookies_file=c_file, cookies_db=c_db)
                 self._sessions[key] = sess
-            elif reload_cookies:
-                self._sessions[key].cookies = load_google_cookies(cookies_file=c_file, cookies_db=c_db)
             return self._sessions[key]
 
     def _account_lock(self, key: SourceKey, account: int) -> asyncio.Lock:
@@ -125,49 +126,64 @@ class GeminiWebClient:
             if cache_key in self._accounts and not force_refresh:
                 return self._accounts[cache_key]
 
-            session = await self._get_session(
-                cookies_file=c_file,
-                cookies_db=c_db,
-                reload_cookies=force_refresh,
-            )
-            url = app_url(acct)
-            page = await session.get(url, timeout=30, allow_redirects=True)
-            if page.status_code != 200:
-                raise RuntimeError(f"Failed to load {url}: HTTP {page.status_code}")
+            had_cached_session = key in self._sessions
+            max_attempts = 1 if (force_refresh or not had_cached_session) else 2
+            last_exc: Exception | None = None
 
-            access_token = extract_access_token(page.text, str(page.url))
-            email_hint = extract_masked_email(page.text)
+            for attempt in range(max_attempts):
+                try:
+                    session = await self._get_session(
+                        cookies_file=c_file,
+                        cookies_db=c_db,
+                        reload_cookies=(force_refresh or attempt > 0),
+                    )
+                    url = app_url(acct)
+                    page = await session.get(url, timeout=30, allow_redirects=True)
+                    if page.status_code != 200:
+                        raise RuntimeError(f"Failed to load {url}: HTTP {page.status_code}")
 
-            rpc_resp = await session.post(
-                batchexecute_url(acct),
-                params={"rpcids": "otAQ7b"},
-                data={
-                    "at": access_token,
-                    "f.req": json.dumps([[["otAQ7b", "[]", None, "generic"]]]),
-                },
-                headers={
-                    "Origin": "https://gemini.google.com",
-                    "Referer": url,
-                    "X-Same-Domain": "1",
-                },
-                timeout=30,
-            )
-            if rpc_resp.status_code != 200:
-                raise RuntimeError(f"GET_USER_STATUS failed on /u/{acct}: HTTP {rpc_resp.status_code}")
+                    access_token = extract_access_token(page.text, str(page.url))
+                    email_hint = extract_masked_email(page.text)
 
-            models = parse_models_from_status(rpc_resp.text)
-            if not models:
-                raise RuntimeError(f"No models parsed from GET_USER_STATUS on /u/{acct}.")
+                    rpc_resp = await session.post(
+                        batchexecute_url(acct),
+                        params={"rpcids": "otAQ7b"},
+                        data={
+                            "at": access_token,
+                            "f.req": json.dumps([[["otAQ7b", "[]", None, "generic"]]]),
+                        },
+                        headers={
+                            "Origin": "https://gemini.google.com",
+                            "Referer": url,
+                            "X-Same-Domain": "1",
+                        },
+                        timeout=30,
+                    )
+                    if rpc_resp.status_code != 200:
+                        raise RuntimeError(
+                            f"GET_USER_STATUS failed on /u/{acct}: HTTP {rpc_resp.status_code}"
+                        )
 
-            info = AccountSession(
-                account=acct,
-                access_token=access_token,
-                models=models,
-                email_hint=email_hint,
-                initialized_at=time.time(),
-            )
-            self._accounts[cache_key] = info
-            return info
+                    models = parse_models_from_status(rpc_resp.text)
+                    if not models:
+                        raise RuntimeError(f"No models parsed from GET_USER_STATUS on /u/{acct}.")
+
+                    info = AccountSession(
+                        account=acct,
+                        access_token=access_token,
+                        models=models,
+                        email_hint=email_hint,
+                        initialized_at=time.time(),
+                    )
+                    self._accounts[cache_key] = info
+                    return info
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt + 1 >= max_attempts:
+                        raise
+
+            assert last_exc is not None
+            raise last_exc
 
     async def list_models(
         self,
