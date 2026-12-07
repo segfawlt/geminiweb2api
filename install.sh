@@ -68,9 +68,9 @@ INSTALLED: geminiweb2api (works from any directory; no daemon created)
 geminiweb2api is installed on PATH, and $CONFIG_DIR exists.
 Please complete Step 2 (cookies + verification) from any working directory:
 
-1. Locate the user's signed-in browser profile (Zen, Firefox, Chrome, Brave,
-   or Edge) and export ALL '.google.com' cookies EXCEPT '__Host-*' cookies
-   into $CONFIG_DIR/cookies.json with permissions 600:
+1. Follow docs/AGENT_SETUP.md to export ALL '.google.com' cookies EXCEPT
+   '__Host-*' cookies from the user's signed-in browser (Zen, Firefox, Chrome,
+   Brave, or Edge) into $CONFIG_DIR/cookies.json with permissions 600:
    [{"name":"...","value":"...","domain":".google.com","path":"/","secure":true}, ...]
    - Note: two cookies alone are not enough; export the full google.com jar.
    - If using Zen/Firefox SQLite, copy cookies.sqlite + -wal/-shm into a temp
@@ -83,8 +83,8 @@ Please complete Step 2 (cookies + verification) from any working directory:
    geminiweb2api verify --account <N> --model <slug> --mode tasks
    Confirm it exits 0 with "PASS: All verification checks passed."
 4. (Optional) Ask the user if they want to wire http://127.0.0.1:8787/v1 into
-   a harness (OpenCode, OmniRoute, LiteLLM, etc.). If yes, inspect their live
-   config first and follow docs/INTEGRATIONS.md.
+   a harness (OpenCode, OmniRoute, LiteLLM) or add 'geminiweb2api mcp'.
+   If yes, inspect their live config first and follow docs/INTEGRATIONS.md.
 ------------------------------------------------------------------------
 
 --- USAGE QUICK REFERENCE ----------------------------------------------
