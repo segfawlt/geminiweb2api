@@ -1,6 +1,6 @@
 <h1 align="center">geminiweb2api</h1>
 
-<p align="center">Expose your Google Gemini Web session as a local OpenAI-compatible HTTP API, stdio MCP server, interactive menu, and CLI — with multi-account routing, Chat & Tasks modes, and true incremental streaming.</p>
+<p align="center">Expose your Google Gemini Web session as a local OpenAI-compatible HTTP API, MCP server with multi-account routing, Chat & Tasks mode and incremental streaming.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-v0.1.0-111827" alt="Version v0.1.0" />
