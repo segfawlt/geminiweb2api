@@ -134,6 +134,23 @@ class SessionStore:
         self.prefixes.clear()
         self.save()
 
+    def match_prefix_index(self, messages: list[tuple[str, str]]) -> tuple[SessionState, int] | None:
+        """Match leading prior turns against `self.prefixes`, allowing trailing `user`/`tool` turns."""
+        norm = normalize_messages(messages)
+        if len(norm) < 2:
+            return None
+        split_idx = len(norm)
+        while split_idx > 0 and norm[split_idx - 1][0] in ("user", "tool"):
+            split_idx -= 1
+        if split_idx <= 0 or split_idx >= len(norm):
+            return None
+        prefix_key = hash_message_list(norm[:split_idx])
+        state = self.prefixes.get(prefix_key)
+        if state is None:
+            return None
+        self.prefixes.move_to_end(prefix_key)
+        return state, split_idx
+
     def match_prefix(self, messages: list[tuple[str, str]]) -> tuple[SessionState, str] | None:
         """Match `messages[:-1]` against prior completions and return `(state, new_user_msg)`."""
         norm = normalize_messages(messages)

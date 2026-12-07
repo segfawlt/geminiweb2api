@@ -19,11 +19,25 @@ from geminiweb2api.client import GeminiWebClient
 from geminiweb2api.pool import AccountPool, PoolEntry
 from geminiweb2api.protocol import parse_model_spec, resolve_model
 from geminiweb2api.sessions import SessionState, SessionStore
+from geminiweb2api.tool_bridge import (
+    TOOL_UNAVAILABLE_SYSTEM_MESSAGE,
+    ToolCallStreamFilter,
+    allowed_tool_names,
+    build_tool_prompt,
+    extract_tool_param_types,
+    format_assistant_tool_calls_xml,
+    format_tool_result_block,
+    parse_tool_calls,
+    strip_tool_markup,
+)
 
 
 class ChatMessage(BaseModel):
     role: str
-    content: str | list[Any]
+    content: str | list[Any] | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -36,6 +50,8 @@ class ChatCompletionRequest(BaseModel):
     account: int | None = None
     session_id: str | None = None
     temporary: bool | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
 
 
 class PoolActiveRequest(BaseModel):
@@ -55,7 +71,9 @@ class PoolEntryRequest(BaseModel):
     id: str | None = None
 
 
-def _extract_text_content(content: str | list[Any]) -> str:
+def _extract_text_content(content: str | list[Any] | None) -> str:
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
     parts: list[str] = []
@@ -67,11 +85,84 @@ def _extract_text_content(content: str | list[Any]) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def format_messages(messages: list[ChatMessage]) -> str:
-    """Format OpenAI chat messages into a clean prompt string for Gemini Web."""
+def _canonical_tool_calls(tool_calls: list[dict[str, Any]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or tc.get("name") or "").strip()
+        raw_args = fn.get("arguments") if fn else tc.get("arguments")
+        if isinstance(raw_args, dict):
+            args_norm = json.dumps(raw_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        elif isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+                args_norm = json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            except Exception:
+                args_norm = raw_args.strip()
+        else:
+            args_norm = "{}"
+        out.append({"id": str(tc.get("id") or ""), "name": name, "arguments": args_norm})
+    return out
+
+
+def canonicalize_assistant_reply(
+    content: str,
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> str:
+    """Create a deterministic string representation of an assistant reply for prefix hashing."""
+    text = content.strip()
+    if not tool_calls:
+        return text
+    calls_json = json.dumps(_canonical_tool_calls(tool_calls), ensure_ascii=False, separators=(",", ":"))
+    return f"{text}\n__TOOL_CALLS__:{calls_json}" if text else f"__TOOL_CALLS__:{calls_json}"
+
+
+def canonicalize_message(msg: ChatMessage) -> tuple[str, str]:
+    """Convert an OpenAI `ChatMessage` into a deterministic `(role, canonical_text)` pair."""
+    role = msg.role.strip().lower()
+    text = _extract_text_content(msg.content).strip()
+    if role == "assistant" and msg.tool_calls:
+        return role, canonicalize_assistant_reply(text, msg.tool_calls)
+    if role == "tool":
+        return role, f"{msg.tool_call_id or ''}|{msg.name or ''}|{text}"
+    return role, text
+
+
+def format_incremental_messages(messages: list[ChatMessage]) -> str:
+    """Format trailing follow-up messages (`user` and/or `tool` results) on an existing thread."""
     if not messages:
         return ""
-    if len(messages) == 1 and messages[0].role.lower() == "user":
+    if len(messages) == 1 and messages[0].role.strip().lower() == "user":
+        return _extract_text_content(messages[0].content)
+    blocks: list[str] = []
+    for msg in messages:
+        role = msg.role.strip().lower()
+        text = _extract_text_content(msg.content)
+        if role == "tool":
+            blocks.append(format_tool_result_block(msg.tool_call_id, msg.name, text))
+        elif role == "assistant" and msg.tool_calls:
+            blocks.append(format_assistant_tool_calls_xml(msg.tool_calls, text))
+        else:
+            blocks.append(text)
+    return "\n\n".join(b for b in blocks if b)
+
+
+def format_messages(
+    messages: list[ChatMessage],
+    tool_prompt: str = "",
+    unavailable_notice: str = "",
+) -> str:
+    """Format OpenAI chat messages (and optional tool rules) into a Gemini Web prompt."""
+    if not messages and not tool_prompt and not unavailable_notice:
+        return ""
+    if (
+        len(messages) == 1
+        and messages[0].role.lower() == "user"
+        and not tool_prompt
+        and not unavailable_notice
+    ):
         return _extract_text_content(messages[0].content)
 
     system_blocks: list[str] = []
@@ -79,13 +170,22 @@ def format_messages(messages: list[ChatMessage]) -> str:
     for msg in messages:
         role = msg.role.lower()
         text = _extract_text_content(msg.content)
-        if role == "system":
+        if role in ("system", "developer"):
             if text:
                 system_blocks.append(text)
         elif role == "assistant":
-            turns.append(f"Assistant: {text}")
+            body = format_assistant_tool_calls_xml(msg.tool_calls, text) if msg.tool_calls else text
+            if body:
+                turns.append(f"Assistant: {body}")
+        elif role == "tool":
+            turns.append(format_tool_result_block(msg.tool_call_id, msg.name, text))
         else:
             turns.append(f"User: {text}")
+
+    if tool_prompt:
+        system_blocks.append(tool_prompt)
+    elif unavailable_notice:
+        system_blocks.append(unavailable_notice)
 
     sections: list[str] = []
     if system_blocks:
@@ -294,16 +394,21 @@ def create_app(
         override_acct = req.account if req.account is not None else (
             parsed_acct if parsed_acct != sentinel else None
         )
-        norm_msgs = [
-            (m.role.strip().lower(), _extract_text_content(m.content).strip())
-            for m in req.messages
-        ]
+        mode = req.mode if req.mode is not None else parsed_mode
+        has_tools = bool(req.tools) and req.tool_choice != "none"
+        tool_bridge_active = has_tools and mode == "chat"
+        tool_prompt = build_tool_prompt(req.tools or [], req.tool_choice) if tool_bridge_active else ""
+        unavailable_notice = (
+            TOOL_UNAVAILABLE_SYSTEM_MESSAGE if (has_tools and mode == "tasks") else ""
+        )
+        allowed_names = allowed_tool_names(req.tools) if tool_bridge_active else set()
+        param_schemas = extract_tool_param_types(req.tools) if tool_bridge_active else {}
+        norm_msgs = [canonicalize_message(m) for m in req.messages]
 
         cid = ""
         rid = ""
         rcid = ""
         context = ""
-        mode = req.mode if req.mode is not None else parsed_mode
         use_temporary = active_pool.temporary_for_mode(mode) if req.temporary is None else req.temporary
         session_tag = f"new({req.session_id or 'auto'})"
 
@@ -321,16 +426,16 @@ def create_app(
             context = named_state.context
             if req.temporary is None:
                 use_temporary = named_state.temporary
-            prompt = norm_msgs[-1][1] if norm_msgs else ""
+            prompt = format_incremental_messages(req.messages[-1:]) if req.messages else ""
             session_tag = f"named-hit({req.session_id})"
         else:
             prefix_hit = (
-                sessions.match_prefix(norm_msgs)
+                sessions.match_prefix_index(norm_msgs)
                 if (not req.session_id and override_acct is None)
                 else None
             )
             if prefix_hit is not None:
-                matched_state, latest_user = prefix_hit
+                matched_state, split_idx = prefix_hit
                 entry = PoolEntry(
                     id=matched_state.entry_id,
                     account=matched_state.account,
@@ -343,11 +448,15 @@ def create_app(
                 context = matched_state.context
                 if req.temporary is None:
                     use_temporary = matched_state.temporary
-                prompt = latest_user
+                prompt = format_incremental_messages(req.messages[split_idx:])
                 session_tag = f"prefix-hit({matched_state.cid})"
             else:
                 entry = active_pool.select(override_account=override_acct)
-                prompt = format_messages(req.messages)
+                prompt = format_messages(
+                    req.messages,
+                    tool_prompt=tool_prompt,
+                    unavailable_notice=unavailable_notice,
+                )
 
         account = entry.account
 
@@ -380,6 +489,7 @@ def create_app(
         t_start = time.monotonic()
         _emit_log(
             f"-> {entry.id} (/u/{account}) model={model_info.slug} mode={mode} "
+            f"tools={len(allowed_names) if tool_bridge_active else 0} "
             f"temp={use_temporary} session={session_tag} stream={req.stream}"
         )
 
@@ -432,6 +542,14 @@ def create_app(
                 )
 
                 text_acc: list[str] = []
+                stream_filter = (
+                    ToolCallStreamFilter(
+                        allowed_names=allowed_names,
+                        param_schemas=param_schemas,
+                    )
+                    if tool_bridge_active
+                    else None
+                )
                 last_cid: str | None = cid or None
                 last_rid: str | None = rid or None
                 last_rcid: str | None = rcid or None
@@ -460,12 +578,18 @@ def create_app(
                             last_rcid = chunk.rcid
                         if chunk.context:
                             last_context = chunk.context
-                        delta: dict[str, str] = {}
+                        delta: dict[str, Any] = {}
                         if chunk.thoughts_delta:
                             delta["reasoning_content"] = chunk.thoughts_delta
                         if chunk.text_delta:
-                            text_acc.append(chunk.text_delta)
-                            delta["content"] = chunk.text_delta
+                            visible_part = (
+                                stream_filter.feed(chunk.text_delta)
+                                if stream_filter is not None
+                                else chunk.text_delta
+                            )
+                            if visible_part:
+                                text_acc.append(visible_part)
+                                delta["content"] = visible_part
                         if delta:
                             yield sse_line(
                                 {
@@ -483,13 +607,72 @@ def create_app(
                                 }
                             )
 
-                    _persist_turn(
-                        "".join(text_acc),
-                        last_cid,
-                        last_rid,
-                        last_rcid,
-                        last_context,
-                    )
+                    emitted_tool_calls: list[dict[str, Any]] = []
+                    if stream_filter is not None:
+                        rem_text, emitted_tool_calls = stream_filter.finish()
+                        if rem_text:
+                            text_acc.append(rem_text)
+                            yield sse_line(
+                                {
+                                    "id": chat_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": response_model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {"content": rem_text},
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
+
+                    visible_full = "".join(text_acc)
+                    if emitted_tool_calls:
+                        yield sse_line(
+                            {
+                                "id": chat_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": response_model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": idx,
+                                                    "id": tc["id"],
+                                                    "type": "function",
+                                                    "function": tc["function"],
+                                                }
+                                                for idx, tc in enumerate(emitted_tool_calls)
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                        _persist_turn(
+                            canonicalize_assistant_reply(visible_full, emitted_tool_calls),
+                            last_cid,
+                            last_rid,
+                            last_rcid,
+                            last_context,
+                        )
+                        finish_reason = "tool_calls"
+                    else:
+                        _persist_turn(
+                            visible_full,
+                            last_cid,
+                            last_rid,
+                            last_rcid,
+                            last_context,
+                        )
+                        finish_reason = "stop"
+
                     yield sse_line(
                         {
                             "id": chat_id,
@@ -500,7 +683,7 @@ def create_app(
                                 {
                                     "index": 0,
                                     "delta": {},
-                                    "finish_reason": "stop",
+                                    "finish_reason": finish_reason,
                                 }
                             ],
                         }
@@ -554,6 +737,37 @@ def create_app(
                 cookies_file=entry.cookies_file,
                 cookies_db=entry.cookies_db,
             )
+        except Exception as exc:
+            _emit_log(
+                f"<- 502 {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s): {exc}"
+            )
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        tool_calls = (
+            parse_tool_calls(
+                res["text"],
+                allowed_names=allowed_names,
+                param_schemas=param_schemas,
+            )
+            if tool_bridge_active
+            else []
+        )
+        if tool_calls:
+            visible = strip_tool_markup(res["text"])
+            _persist_turn(
+                canonicalize_assistant_reply(visible, tool_calls),
+                res.get("cid"),
+                res.get("rid"),
+                res.get("rcid"),
+                res.get("context"),
+            )
+            message: dict[str, Any] = {
+                "role": "assistant",
+                "content": visible or None,
+                "tool_calls": tool_calls,
+            }
+            finish_reason = "tool_calls"
+        else:
             _persist_turn(
                 res["text"],
                 res.get("cid"),
@@ -561,19 +775,15 @@ def create_app(
                 res.get("rcid"),
                 res.get("context"),
             )
-            _emit_log(
-                f"<- 200 {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s)"
-            )
-        except Exception as exc:
-            _emit_log(
-                f"<- 502 {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s): {exc}"
-            )
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            message = {
+                "role": "assistant",
+                "content": res["text"],
+            }
+            finish_reason = "stop"
 
-        message: dict[str, Any] = {
-            "role": "assistant",
-            "content": res["text"],
-        }
+        _emit_log(
+            f"<- 200 {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s)"
+        )
         if res["thoughts"]:
             message["reasoning_content"] = res["thoughts"]
 
@@ -586,7 +796,7 @@ def create_app(
                 {
                     "index": 0,
                     "message": message,
-                    "finish_reason": "stop",
+                    "finish_reason": finish_reason,
                 }
             ],
         }
