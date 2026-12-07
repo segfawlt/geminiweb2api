@@ -135,7 +135,7 @@ def test_interactive_history_menu_persists_per_mode_temporary(tmp_path: Path, mo
     prompter = ScriptedPrompter(
         [
             ("select", "history"),
-            ("select", "save_chat"),
+            ("select", "save_all"),
             ("select", "quit"),
         ]
     )
@@ -150,6 +150,6 @@ def test_interactive_history_menu_persists_per_mode_temporary(tmp_path: Path, mo
 
     reloaded = AccountPool.load(default_account=4, config_path=pool_path)
     assert reloaded.temporary_chat is False
-    assert reloaded.temporary_tasks is True
+    assert reloaded.temporary_tasks is False
     assert reloaded.temporary_for_mode("chat") is False
-    assert reloaded.temporary_for_mode("tasks") is True
+    assert reloaded.temporary_for_mode("tasks") is False
