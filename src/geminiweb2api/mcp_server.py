@@ -17,7 +17,7 @@ try:
 except (ImportError, ModuleNotFoundError):
     from mcp.server.mcpserver import MCPServer as FastMCP
 
-from geminiweb2api.client import GeminiWebClient, default_temporary
+from geminiweb2api.client import GeminiWebClient
 from geminiweb2api.pool import AccountPool, PoolEntry
 from geminiweb2api.protocol import StreamChunk
 from geminiweb2api.sessions import SessionState, SessionStore
@@ -59,16 +59,16 @@ async def stream_via_server_or_direct(
 ) -> AsyncIterator[StreamChunk]:
     """Stream via the warm local HTTP server when reachable, else fall back to direct mode."""
     server_url = get_server_url()
-    use_temp = default_temporary() if temporary is None else temporary
 
     if not direct and server_is_reachable(server_url):
         payload: dict[str, Any] = {
             "model": model,
             "mode": mode,
             "stream": True,
-            "temporary": use_temp,
             "messages": [{"role": "user", "content": prompt}],
         }
+        if temporary is not None:
+            payload["temporary"] = temporary
         if account is not None:
             payload["account"] = account
         if reasoning_effort is not None:
@@ -116,6 +116,7 @@ async def stream_via_server_or_direct(
 
     # Direct fallback (also supports persistent named sessions via SessionStore)
     pool = AccountPool.load()
+    use_temp = pool.temporary_for_mode(mode) if temporary is None else temporary
     sessions = SessionStore.load()
     named_state = sessions.get_named(session_id) if session_id else None
 
@@ -226,12 +227,13 @@ async def gemini_task(
     session_id: str | None = None,
     account: int | None = None,
     show_thoughts: bool = False,
-    temporary: bool = True,
+    temporary: bool | None = None,
 ) -> str:
     """Run Gemini Web Tasks mode (reliable web search and multi-step execution; cannot force reasoning effort).
 
     Best for live research, web verification, and multi-step tasks. Supports multi-turn
-    continuity via session_id and runs in Temporary Chat mode by default.
+    continuity via session_id. Uses your configured history/temporary mode by default
+    (pass temporary=True/False to override).
     """
     thoughts, text = await collect_via_server_or_direct(
         prompt=prompt,
@@ -254,14 +256,14 @@ async def gemini_chat(
     reasoning_effort: Literal["low", "medium", "high"] = "high",
     account: int | None = None,
     show_thoughts: bool = False,
-    temporary: bool = True,
+    temporary: bool | None = None,
 ) -> str:
     """Run Gemini Web Chat mode with controllable reasoning_effort (low/medium/high).
 
     Web search may not trigger reliably; can only execute Python sandbox snippets (cannot run
     shell commands, tests, or arbitrary tools). Best for static code inspection without running
     tests, architecture review, and reasoning-heavy Q&A. Supports multi-turn session_id and
-    runs in Temporary Chat mode by default.
+    uses your configured history/temporary mode by default (pass temporary=True/False to override).
     """
     thoughts, text = await collect_via_server_or_direct(
         prompt=prompt,

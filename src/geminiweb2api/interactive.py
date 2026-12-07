@@ -187,11 +187,14 @@ class InteractiveSession:
             f"*{e.id}" if e.id == active.id else e.id for e in enabled
         ) or "none"
         state = "[green]RUNNING[/green]" if self._server_running() else "[red]STOPPED[/red]"
+        chat_hist = "temp" if self.pool.temporary_chat else "saved"
+        tasks_hist = "temp" if self.pool.temporary_tasks else "saved"
         body = (
             f"Server: [bold]http://{self.host}:{self.port}/v1[/bold]  [{state}]\n"
             f"Active: [cyan]{active.id}[/cyan] (/u/{active.account})   "
             f"Strategy: [yellow]{self.pool.strategy}[/yellow]\n"
-            f"Pool ({len(enabled)}/{len(self.pool.entries)}): {pool_list}"
+            f"Pool ({len(enabled)}/{len(self.pool.entries)}): {pool_list}   "
+            f"History: Chat=[cyan]{chat_hist}[/cyan], Tasks=[cyan]{tasks_hist}[/cyan]"
         )
         if subtitle:
             body += f"\n[bold]{subtitle}[/bold]"
@@ -384,6 +387,34 @@ class InteractiveSession:
             elif choice == "probe":
                 await self._probe_accounts()
 
+    async def _configure_history_menu(self) -> None:
+        self._render_screen_header("Chat History & Temporary Mode")
+        selected = await self.prompter.select(
+            "Choose whether new Gemini Web chats are temporary or saved to sidebar:",
+            [
+                ("All temporary (Chat: temp, Tasks: temp) — clean sidebar", "all_temp"),
+                ("Save Chat, temporary Tasks (Chat: saved, Tasks: temp)", "save_chat"),
+                ("Temporary Chat, save Tasks (Chat: temp, Tasks: saved)", "save_tasks"),
+                ("Save all (Chat: saved, Tasks: saved) — keep in sidebar", "save_all"),
+                ("<- Back to main menu", "__back__"),
+            ],
+        )
+        if not selected or selected == "__back__":
+            return
+
+        presets: dict[str, tuple[bool, bool]] = {
+            "all_temp": (True, True),
+            "save_chat": (False, True),
+            "save_tasks": (True, False),
+            "save_all": (False, False),
+        }
+        chat_t, tasks_t = presets[selected]
+        self.pool.set_temporary(chat=chat_t, tasks=tasks_t)
+        self.pool.save()
+        summary = f"Chat={'temp' if chat_t else 'saved'}, Tasks={'temp' if tasks_t else 'saved'}"
+        self._emit_log(f"History mode -> {summary}")
+        self._notice = f"History mode updated: {summary}."
+
     async def run(self) -> int:
         if self.auto_start:
             await self._start_server()
@@ -394,6 +425,11 @@ class InteractiveSession:
                 server_action_label = (
                     "Stop server" if self._server_running() else "Start server"
                 )
+                hist_label = (
+                    f"Chat history / temporary mode "
+                    f"(Chat: {'temp' if self.pool.temporary_chat else 'saved'}, "
+                    f"Tasks: {'temp' if self.pool.temporary_tasks else 'saved'})"
+                )
                 choice = await self.prompter.select(
                     "Main menu:",
                     [
@@ -401,6 +437,7 @@ class InteractiveSession:
                         ("Switch active account", "switch"),
                         ("Manage account pool", "pool"),
                         (f"Toggle routing strategy (current: {self.pool.strategy})", "strategy"),
+                        (hist_label, "history"),
                         (server_action_label, "server"),
                         ("Quit", "quit"),
                     ],
@@ -419,6 +456,8 @@ class InteractiveSession:
                     self.pool.save()
                     self._emit_log(f"Routing strategy -> {next_strategy}")
                     self._notice = f"Routing strategy set to {next_strategy}."
+                elif choice == "history":
+                    await self._configure_history_menu()
                 elif choice == "server":
                     if self._server_running():
                         await self._stop_server()

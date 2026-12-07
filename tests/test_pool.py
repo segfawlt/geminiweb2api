@@ -57,3 +57,28 @@ def test_remove_entry_guards_last_and_updates_active(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="last remaining"):
         pool.remove_entry("u2")
+
+
+def test_temporary_settings_persist_and_env_override(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_TEMPORARY_CHAT", raising=False)
+    pool_file = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=4, config_path=pool_file)
+
+    assert pool.temporary_chat is True
+    assert pool.temporary_tasks is True
+    assert pool.temporary_for_mode("chat") is True
+    assert pool.temporary_for_mode("tasks") is True
+
+    pool.set_temporary(chat=False, tasks=True)
+    pool.save()
+
+    reloaded = AccountPool.load(default_account=4, config_path=pool_file)
+    assert reloaded.temporary_chat is False
+    assert reloaded.temporary_tasks is True
+    assert reloaded.temporary_for_mode("chat") is False
+    assert reloaded.temporary_for_mode("tasks") is True
+
+    monkeypatch.setenv("GEMINI_TEMPORARY_CHAT", "false")
+    assert reloaded.temporary_for_mode("tasks") is False
+    monkeypatch.setenv("GEMINI_TEMPORARY_CHAT", "true")
+    assert reloaded.temporary_for_mode("chat") is True

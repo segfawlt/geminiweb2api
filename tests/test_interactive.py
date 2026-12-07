@@ -125,3 +125,31 @@ def test_interactive_autostart_serves_and_exits_cleanly(tmp_path: Path) -> None:
         assert not session._server_running()
 
     asyncio.run(_run())
+
+
+def test_interactive_history_menu_persists_per_mode_temporary(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_TEMPORARY_CHAT", raising=False)
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=4, config_path=pool_path)
+
+    prompter = ScriptedPrompter(
+        [
+            ("select", "history"),
+            ("select", "save_chat"),
+            ("select", "quit"),
+        ]
+    )
+    session = InteractiveSession(
+        pool=pool,
+        auto_start=False,
+        prompter=prompter,
+        console=Console(quiet=True),
+    )
+    rc = asyncio.run(session.run())
+    assert rc == 0
+
+    reloaded = AccountPool.load(default_account=4, config_path=pool_path)
+    assert reloaded.temporary_chat is False
+    assert reloaded.temporary_tasks is True
+    assert reloaded.temporary_for_mode("chat") is False
+    assert reloaded.temporary_for_mode("tasks") is True

@@ -12,7 +12,7 @@ import urllib.request
 
 import uvicorn
 
-from geminiweb2api.client import GeminiWebClient, default_temporary
+from geminiweb2api.client import GeminiWebClient
 from geminiweb2api.cookies import inspect_cookie_source
 from geminiweb2api.mcp_server import (
     _server_headers,
@@ -22,6 +22,7 @@ from geminiweb2api.mcp_server import (
     server_is_reachable,
     stream_via_server_or_direct,
 )
+from geminiweb2api.pool import AccountPool
 from geminiweb2api.protocol import parse_model_spec, resolve_model
 from geminiweb2api.server import create_app
 from geminiweb2api.sessions import SessionStore
@@ -220,11 +221,14 @@ async def _cmd_query(args: argparse.Namespace, fixed_mode: str | None = None, de
     )
     mode = fixed_mode or getattr(args, "mode", None) or parsed_mode
     extended_thinking = False if mode == "tasks" else bool(getattr(args, "thinking", False))
-    temporary = False if getattr(args, "save_chat", False) else default_temporary()
+    temporary: bool | None = False if getattr(args, "save_chat", False) else None
     session_id = getattr(args, "session", None)
     direct = bool(getattr(args, "direct", False))
 
     if getattr(args, "json", False):
+        resolved_temp = (
+            AccountPool.load().temporary_for_mode(mode) if temporary is None else temporary
+        )
         client = GeminiWebClient(default_account=account if account is not None else 4)
         try:
             res = await client.generate(
@@ -233,7 +237,7 @@ async def _cmd_query(args: argparse.Namespace, fixed_mode: str | None = None, de
                 mode=mode,
                 account=account,
                 extended_thinking=extended_thinking,
-                temporary=temporary,
+                temporary=resolved_temp,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

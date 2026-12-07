@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from geminiweb2api.client import GeminiWebClient, default_temporary
+from geminiweb2api.client import GeminiWebClient
 from geminiweb2api.pool import AccountPool, PoolEntry
 from geminiweb2api.protocol import parse_model_spec, resolve_model
 from geminiweb2api.sessions import SessionState, SessionStore
@@ -303,7 +303,8 @@ def create_app(
         rid = ""
         rcid = ""
         context = ""
-        use_temporary = default_temporary() if req.temporary is None else req.temporary
+        mode = req.mode if req.mode is not None else parsed_mode
+        use_temporary = active_pool.temporary_for_mode(mode) if req.temporary is None else req.temporary
         session_tag = f"new({req.session_id or 'auto'})"
 
         named_state = sessions.get_named(req.session_id) if req.session_id else None
@@ -349,7 +350,6 @@ def create_app(
                 prompt = format_messages(req.messages)
 
         account = entry.account
-        mode = req.mode if req.mode is not None else parsed_mode
 
         try:
             acct_info = await web_client.ensure_account(

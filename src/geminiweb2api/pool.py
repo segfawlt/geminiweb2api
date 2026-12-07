@@ -64,6 +64,8 @@ class AccountPool:
         active_id: str,
         strategy: Literal["single", "round_robin"] = "single",
         config_path: Path | None = None,
+        temporary_chat: bool = True,
+        temporary_tasks: bool = True,
     ) -> None:
         if not entries:
             raise ValueError("AccountPool requires at least one entry.")
@@ -73,6 +75,8 @@ class AccountPool:
         self.active_id = active_id
         self.strategy: Literal["single", "round_robin"] = strategy
         self.config_path = config_path or _default_pool_path()
+        self.temporary_chat = bool(temporary_chat)
+        self.temporary_tasks = bool(temporary_tasks)
         self._rr_index = 0
 
     @classmethod
@@ -98,6 +102,8 @@ class AccountPool:
                     active_id=active_id,
                     strategy=strategy,
                     config_path=path,
+                    temporary_chat=bool(data.get("temporary_chat", True)),
+                    temporary_tasks=bool(data.get("temporary_tasks", True)),
                 )
 
         default_id = f"u{default_account}"
@@ -113,6 +119,8 @@ class AccountPool:
         payload = {
             "active_id": self.active_id,
             "strategy": self.strategy,
+            "temporary_chat": self.temporary_chat,
+            "temporary_tasks": self.temporary_tasks,
             "entries": [e.to_dict() for e in self.entries],
         }
         self.config_path.write_text(
@@ -172,6 +180,23 @@ class AccountPool:
             raise ValueError(f"Unsupported strategy '{strategy}'. Expected 'single' or 'round_robin'.")
         self.strategy = strategy  # type: ignore[assignment]
         return self.strategy
+
+    def set_temporary(
+        self,
+        chat: bool | None = None,
+        tasks: bool | None = None,
+    ) -> tuple[bool, bool]:
+        if chat is not None:
+            self.temporary_chat = bool(chat)
+        if tasks is not None:
+            self.temporary_tasks = bool(tasks)
+        return self.temporary_chat, self.temporary_tasks
+
+    def temporary_for_mode(self, mode: str) -> bool:
+        env = os.getenv("GEMINI_TEMPORARY_CHAT", "").strip().lower()
+        if env:
+            return env in ("1", "true", "yes", "on")
+        return self.temporary_tasks if mode == "tasks" else self.temporary_chat
 
     def _make_entry_id(self, account: int, label: str) -> str:
         slug = _slug_label(label)
@@ -243,5 +268,7 @@ class AccountPool:
         return {
             "active_id": self.active_id,
             "strategy": self.strategy,
+            "temporary_chat": self.temporary_chat,
+            "temporary_tasks": self.temporary_tasks,
             "entries": [e.to_dict() for e in self.entries],
         }
