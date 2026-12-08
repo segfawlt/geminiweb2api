@@ -251,3 +251,48 @@ def test_interactive_warns_when_browser_profile_running(
     rendered = console.export_text()
     assert "WARN: Browser running (chromium, PID 4242)" in rendered
     assert "close the browser before running the server" in rendered
+
+
+def test_interactive_requests_monitor_displays_cancels_and_clears(tmp_path: Path) -> None:
+    from geminiweb2api.tracker import RequestTracker
+
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=0, config_path=pool_path)
+    tracker = RequestTracker(stall_seconds=10.0)
+
+    r_done = tracker.start(account_id="u0", account=0, model="4-hydrogen:chat", mode="chat", prompt="Quick done")
+    tracker.record_activity(r_done.id, chars=42)
+    tracker.finish(r_done.id, state="done")
+
+    r_stall = tracker.start(account_id="u0", account=0, model="carbon:chat", mode="chat", session_id="s-stall", prompt="Stalled ask")
+    r_stall.last_activity_mono -= 25.0
+
+    r_run = tracker.start(account_id="u0", account=0, model="auto:chat", mode="chat", prompt="Live ask")
+
+    prompter = ScriptedPrompter(
+        [
+            ("select", "requests"),
+            ("select", "cancel_stalled"),
+            ("select", "clear"),
+            ("select", "back"),
+            ("select", "quit"),
+        ]
+    )
+    console = Console(record=True, width=130)
+    session = InteractiveSession(
+        pool=pool,
+        auto_start=False,
+        prompter=prompter,
+        console=console,
+        tracker=tracker,
+    )
+    rc = asyncio.run(session.run())
+    assert rc == 0
+
+    rendered = console.export_text()
+    assert "Live Requests & Connections" in rendered
+    assert "Stalled ask" in rendered
+    assert "stalled" in rendered
+    assert r_stall._cancelled is True
+    assert r_run._cancelled is False
+    assert tracker.summary()["done"] == 0

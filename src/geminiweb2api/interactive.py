@@ -15,11 +15,13 @@ import questionary
 import uvicorn
 from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 
 from geminiweb2api.client import GeminiWebClient
 from geminiweb2api.cookies import detect_running_browser_profile, format_browser_running_warning
 from geminiweb2api.pool import AccountPool, PoolEntry
 from geminiweb2api.server import create_app
+from geminiweb2api.tracker import RequestTracker
 
 
 class Prompter(Protocol):
@@ -109,6 +111,7 @@ class InteractiveSession:
         auto_probe: bool | None = None,
         prompter: Prompter | None = None,
         console: Console | None = None,
+        tracker: RequestTracker | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -119,6 +122,7 @@ class InteractiveSession:
         self.prompter: Prompter = prompter or QuestionaryPrompter()
         self.console = console or Console()
         self.client = GeminiWebClient(default_account=self.pool.active_entry().account)
+        self.tracker = tracker or RequestTracker()
 
         self.log_buffer: deque[str] = deque(maxlen=200)
         self._log_queue: asyncio.Queue[str] = asyncio.Queue()
@@ -144,6 +148,7 @@ class InteractiveSession:
             pool=self.pool,
             log_callback=self._emit_log,
             client=self.client,
+            tracker=self.tracker,
         )
         config = uvicorn.Config(
             fastapi_app,
@@ -208,6 +213,18 @@ class InteractiveSession:
             self.pool.save()
         return True
 
+    def _format_req_summary(self, *, markup: bool = True) -> str:
+        s = self.tracker.summary()
+        parts = [f"{s['active']} active"]
+        if s["stalled"]:
+            parts.append(
+                f"[bold yellow]{s['stalled']} stalled[/bold yellow]" if markup else f"{s['stalled']} stalled"
+            )
+        if s["error"]:
+            parts.append(f"[red]{s['error']} err[/red]" if markup else f"{s['error']} err")
+        parts.append(f"{s['done']} done")
+        return " · ".join(parts)
+
     def _render_screen_header(self, subtitle: str = "") -> None:
         self.console.clear()
         active = self.pool.active_entry()
@@ -219,15 +236,17 @@ class InteractiveSession:
         hist_mode = "temporary" if (self.pool.temporary_chat and self.pool.temporary_tasks) else "saved"
         active_detail = f"/u/{active.account} · {active.email}" if active.email else f"/u/{active.account}"
         active_models = self._model_summaries.get(active.id) or ", ".join(active.models)
+        line2 = f"Active: [cyan]{active.id}[/cyan] ({active_detail})"
+        if active_models:
+            line2 += f"   Models: [dim]{active_models}[/dim]"
         body = (
-            f"Server: [bold]http://{self.host}:{self.port}/v1[/bold]  [{state}]\n"
-            f"Active: [cyan]{active.id}[/cyan] ({active_detail})   "
-            f"Strategy: [yellow]{self.pool.strategy}[/yellow]\n"
-            f"Pool ({len(enabled)}/{len(self.pool.entries)}): {pool_list}   "
+            f"Server: [bold]http://{self.host}:{self.port}/v1[/bold]  [{state}]   "
+            f"Requests: {self._format_req_summary(markup=True)}\n"
+            f"{line2}\n"
+            f"Pool: {len(enabled)}/{len(self.pool.entries)} ({pool_list})   "
+            f"Strategy: [yellow]{self.pool.strategy}[/yellow]   "
             f"History: [cyan]{hist_mode}[/cyan]"
         )
-        if active_models:
-            body += f"\nModels: [dim]{active_models}[/dim]"
         lock = detect_running_browser_profile(
             cookies_db=active.cookies_db,
             browser_profile=active.browser_profile,
@@ -318,6 +337,11 @@ class InteractiveSession:
             acct = item["account"]
             if "error" in item:
                 self.console.print(f"  /u/{acct}: [dim]unavailable ({item['error']})[/dim]")
+                continue
+            if "duplicate_of" in item:
+                self.console.print(
+                    f"  /u/{acct}: [dim]same as /u/{item['duplicate_of']} ({item['email']})[/dim]"
+                )
                 continue
             email_hint = str(item.get("email") or "")
             model_slugs = [m["slug"] for m in item["models"]]
@@ -460,6 +484,95 @@ class InteractiveSession:
         self._emit_log(f"History mode -> {label}")
         self._notice = f"History mode updated: {label}."
 
+    async def _requests_menu(self) -> None:
+        state_styles = {
+            "running": "[cyan]running[/cyan]",
+            "stalled": "[bold yellow]stalled[/bold yellow]",
+            "done": "[green]done[/green]",
+            "error": "[red]error[/red]",
+            "cancelled": "[dim]cancelled[/dim]",
+        }
+        while True:
+            self._render_screen_header("Live Requests & Connections")
+            items = self.tracker.list_requests()
+            summary = self.tracker.summary()
+
+            if items:
+                table = Table(show_header=True, header_style="bold", expand=False)
+                table.add_column("ID", style="cyan", no_wrap=True)
+                table.add_column("State", no_wrap=True)
+                table.add_column("Model", no_wrap=True)
+                table.add_column("Session", no_wrap=True)
+                table.add_column("Elapsed", justify="right", no_wrap=True)
+                table.add_column("Idle", justify="right", no_wrap=True)
+                table.add_column("Chars", justify="right", no_wrap=True)
+                table.add_column("Prompt / Error")
+                for req in items:
+                    d = req.to_dict(stall_seconds=self.tracker.stall_seconds)
+                    st = d["state"]
+                    detail = d["error"] if d["error"] else d["prompt_preview"]
+                    if len(detail) > 48:
+                        detail = detail[:45].rstrip() + "..."
+                    if d["error"]:
+                        detail = f"[red]{detail}[/red]"
+                    table.add_row(
+                        d["id"],
+                        state_styles.get(st, st),
+                        d["model"],
+                        d["session_id"] or "-",
+                        f"{d['elapsed_s']:.1f}s",
+                        f"{d['idle_s']:.1f}s" if st in ("running", "stalled") else "-",
+                        str(d["chars"]),
+                        detail,
+                    )
+                self.console.print(table)
+            else:
+                self.console.print("[dim](no requests recorded yet)[/dim]\n")
+
+            choices: list[tuple[str, str]] = [("Refresh", "refresh")]
+            active_items = [r for r in items if self.tracker.is_active(r.id)]
+            if active_items:
+                choices.append(("Cancel an active request", "cancel"))
+            if summary["stalled"]:
+                choices.append((f"Cancel all stalled ({summary['stalled']})", "cancel_stalled"))
+            finished_count = len(items) - len(active_items)
+            if finished_count:
+                choices.append(("Clear finished history", "clear"))
+            choices.append(("Watch live server logs", "logs"))
+            choices.append(("<- Back to main menu", "back"))
+
+            action = await self.prompter.select("Request monitor:", choices)
+            if action in (None, "back"):
+                return
+            if action == "refresh":
+                continue
+            if action == "logs":
+                await self._watch_logs()
+            elif action == "cancel":
+                cancel_choices = [
+                    (
+                        f"{r.id} [{r.effective_state(stall_seconds=self.tracker.stall_seconds)}] "
+                        f"{r.model} — {r.prompt_preview}",
+                        r.id,
+                    )
+                    for r in active_items
+                ]
+                cancel_choices.append(("<- Back", "__back__"))
+                target = await self.prompter.select("Select request to cancel:", cancel_choices)
+                if target and target != "__back__":
+                    if self.tracker.cancel(target):
+                        self._emit_log(f"tracker: cancelled {target} from TUI")
+                        self._notice = f"Cancelled {target}."
+                    else:
+                        self._notice = f"{target} already finished."
+            elif action == "cancel_stalled":
+                cancelled = self.tracker.cancel_all(stalled_only=True)
+                self._emit_log(f"tracker: cancelled {len(cancelled)} stalled request(s)")
+                self._notice = f"Cancelled {len(cancelled)} stalled request(s)."
+            elif action == "clear":
+                cleared = self.tracker.clear_history()
+                self._notice = f"Cleared {cleared} finished request(s)."
+
     async def run(self) -> int:
         if self.auto_start:
             await self._start_server()
@@ -480,9 +593,16 @@ class InteractiveSession:
                     else "saved"
                 )
                 hist_label = f"Chat history (current: {hist_state})"
+                s = self.tracker.summary()
+                req_badge = (
+                    f"{s['active']} active, {s['stalled']} stalled"
+                    if (s["active"] or s["stalled"])
+                    else (f"{s['done']} done" if s["done"] else "idle")
+                )
                 choice = await self.prompter.select(
                     "Main menu:",
                     [
+                        (f"Requests & connections ({req_badge})", "requests"),
                         ("Watch live server logs", "logs"),
                         ("Switch active account", "switch"),
                         ("Manage account pool", "pool"),
@@ -494,7 +614,9 @@ class InteractiveSession:
                 )
                 if choice in (None, "quit"):
                     break
-                if choice == "logs":
+                if choice == "requests":
+                    await self._requests_menu()
+                elif choice == "logs":
                     await self._watch_logs()
                 elif choice == "switch":
                     await self._switch_account_menu()

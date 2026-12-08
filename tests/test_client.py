@@ -75,3 +75,71 @@ def test_ensure_account_reloads_cookies_into_fresh_session_on_cached_auth_failur
         await c.close()
 
     asyncio.run(_run())
+
+
+def test_stream_raises_idle_timeout_on_stalled_response(monkeypatch) -> None:
+    import pytest
+
+    class HangingStreamResp:
+        status_code = 200
+
+        async def aiter_content(self):
+            yield b")]}\'\n"
+            await asyncio.sleep(5.0)
+
+        async def aclose(self) -> None:
+            pass
+
+    class HangingSession:
+        async def post(self, _url: str, **_kwargs):
+            return HangingStreamResp()
+
+        async def close(self) -> None:
+            pass
+
+    async def fake_ensure_account(self, acct: int, **_kwargs):
+        return client_mod.AccountSession(
+            account=acct,
+            access_token="tok",
+            models=[ModelInfo(model_id="m1", display_name="Carbon", description="", model_number=1, capacity=1)],
+            email_hint="gi***@gmail.com",
+            initialized_at=0.0,
+        )
+
+    async def fake_get_session(self, **_kwargs):
+        return HangingSession()
+
+    monkeypatch.setattr(GeminiWebClient, "ensure_account", fake_ensure_account)
+    monkeypatch.setattr(GeminiWebClient, "_get_session", fake_get_session)
+
+    async def _run() -> None:
+        c = GeminiWebClient(default_account=0, idle_timeout=0.08)
+        with pytest.raises(TimeoutError, match="stalled"):
+            async for _chunk in c.stream(prompt="Hi", model="carbon", mode="chat"):
+                pass
+
+    asyncio.run(_run())
+
+
+def test_list_accounts_marks_duplicate_fallback_slots(monkeypatch) -> None:
+    async def fake_ensure_account(self, acct: int, **_kwargs):
+        if acct >= 2:
+            raise RuntimeError("not signed in")
+        return client_mod.AccountSession(
+            account=acct,
+            access_token="tok",
+            models=[ModelInfo(model_id="m1", display_name="Carbon", description="", model_number=1, capacity=1)],
+            email_hint="gi***@gmail.com",
+            initialized_at=0.0,
+        )
+
+    monkeypatch.setattr(GeminiWebClient, "ensure_account", fake_ensure_account)
+
+    async def _run() -> None:
+        c = GeminiWebClient(default_account=0)
+        res = await c.list_accounts(max_index=3)
+        assert "duplicate_of" not in res[0]
+        assert res[1]["duplicate_of"] == 0
+        assert "error" in res[2]
+
+    asyncio.run(_run())

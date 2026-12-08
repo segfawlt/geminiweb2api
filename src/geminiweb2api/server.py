@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -19,6 +20,7 @@ from geminiweb2api.client import GeminiWebClient
 from geminiweb2api.pool import AccountPool, PoolEntry
 from geminiweb2api.protocol import parse_model_spec, resolve_model
 from geminiweb2api.sessions import SessionState, SessionStore
+from geminiweb2api.tracker import RequestTracker
 from geminiweb2api.tool_bridge import (
     TOOL_UNAVAILABLE_SYSTEM_MESSAGE,
     ToolCallStreamFilter,
@@ -218,12 +220,14 @@ def create_app(
     log_callback: Callable[[str], None] | None = None,
     client: GeminiWebClient | None = None,
     session_store: SessionStore | None = None,
+    tracker: RequestTracker | None = None,
 ) -> FastAPI:
     env_acct = int(os.getenv("GEMINI_ACCOUNT_INDEX", "4").strip())
     resolved_default = default_account if default_account is not None else env_acct
     active_pool = pool or AccountPool.load(default_account=resolved_default)
     web_client = client or GeminiWebClient(default_account=active_pool.active_entry().account)
     sessions = session_store or SessionStore.load()
+    active_tracker = tracker or RequestTracker()
 
     def _emit_log(msg: str) -> None:
         if log_callback is not None:
@@ -244,6 +248,7 @@ def create_app(
     app.state.pool = active_pool
     app.state.client = web_client
     app.state.sessions = sessions
+    app.state.tracker = active_tracker
 
     app.add_middleware(
         CORSMiddleware,
@@ -381,6 +386,29 @@ def create_app(
         _emit_log("session: cleared all sessions")
         return {"cleared": True}
 
+    @app.get("/v1/requests", dependencies=[Depends(_require_api_key)])
+    async def list_requests() -> dict[str, Any]:
+        return {
+            "summary": active_tracker.summary(),
+            "requests": [
+                r.to_dict(stall_seconds=active_tracker.stall_seconds)
+                for r in active_tracker.list_requests()
+            ],
+        }
+
+    @app.post("/v1/requests/{req_id}/cancel", dependencies=[Depends(_require_api_key)])
+    async def cancel_request(req_id: str) -> dict[str, Any]:
+        if not active_tracker.cancel(req_id):
+            raise HTTPException(status_code=404, detail=f"Active request '{req_id}' not found.")
+        _emit_log(f"tracker: cancelled {req_id}")
+        return {"cancelled": True, "id": req_id}
+
+    @app.delete("/v1/requests/history", dependencies=[Depends(_require_api_key)])
+    async def clear_request_history() -> dict[str, int]:
+        cleared = active_tracker.clear_history()
+        _emit_log(f"tracker: cleared {cleared} finished request(s)")
+        return {"cleared": cleared}
+
     @app.post("/v1/chat/completions", dependencies=[Depends(_require_api_key)])
     async def chat_completions(req: ChatCompletionRequest):
         sentinel = -1
@@ -492,6 +520,15 @@ def create_app(
             f"tools={len(allowed_names) if tool_bridge_active else 0} "
             f"temp={use_temporary} session={session_tag} stream={req.stream}"
         )
+        tracked = active_tracker.start(
+            account_id=entry.id,
+            account=account,
+            model=f"{model_info.slug}:{mode}",
+            mode=mode,
+            session_id=req.session_id or "",
+            stream=req.stream,
+            prompt=prompt,
+        )
 
         def _persist_turn(
             reply_text: str,
@@ -525,6 +562,7 @@ def create_app(
                 def sse_line(payload: dict[str, Any]) -> str:
                     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
+                active_tracker.attach_task(tracked.id, asyncio.current_task())
                 yield sse_line(
                     {
                         "id": chat_id,
@@ -578,6 +616,13 @@ def create_app(
                             last_rcid = chunk.rcid
                         if chunk.context:
                             last_context = chunk.context
+                        if tracked._cancelled:
+                            raise asyncio.CancelledError()
+                        if chunk.thoughts_delta or chunk.text_delta:
+                            active_tracker.record_activity(
+                                tracked.id,
+                                chars=len(chunk.thoughts_delta) + len(chunk.text_delta),
+                            )
                         delta: dict[str, Any] = {}
                         if chunk.thoughts_delta:
                             delta["reasoning_content"] = chunk.thoughts_delta
@@ -688,10 +733,22 @@ def create_app(
                             ],
                         }
                     )
+                    active_tracker.finish(tracked.id, state="done")
                     _emit_log(
                         f"<- 200 {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s)"
                     )
+                except asyncio.CancelledError:
+                    active_tracker.finish(
+                        tracked.id,
+                        state="cancelled",
+                        error=tracked.error or "Client disconnected or cancelled",
+                    )
+                    _emit_log(
+                        f"<- CANCEL {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s)"
+                    )
+                    raise
                 except Exception as exc:
+                    active_tracker.finish(tracked.id, state="error", error=str(exc))
                     _emit_log(
                         f"<- ERR {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s): {exc}"
                     )
@@ -710,6 +767,13 @@ def create_app(
                             ],
                         }
                     )
+                finally:
+                    if active_tracker.is_active(tracked.id):
+                        active_tracker.finish(
+                            tracked.id,
+                            state="cancelled",
+                            error=tracked.error or "Stream closed early",
+                        )
 
                 yield "data: [DONE]\n\n"
 
@@ -722,8 +786,8 @@ def create_app(
                 },
             )
 
-        try:
-            res = await web_client.generate(
+        gen_task = asyncio.create_task(
+            web_client.generate(
                 prompt=prompt,
                 model=model_info.model_id,
                 mode=mode,
@@ -737,11 +801,28 @@ def create_app(
                 cookies_file=entry.cookies_file,
                 cookies_db=entry.cookies_db,
             )
+        )
+        active_tracker.attach_task(tracked.id, gen_task)
+        try:
+            res = await gen_task
+        except asyncio.CancelledError as exc:
+            reason = tracked.error or "Request cancelled"
+            active_tracker.finish(tracked.id, state="cancelled", error=reason)
+            _emit_log(
+                f"<- CANCEL {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s)"
+            )
+            raise HTTPException(status_code=499, detail=reason) from exc
         except Exception as exc:
+            active_tracker.finish(tracked.id, state="error", error=str(exc))
             _emit_log(
                 f"<- 502 {entry.id} model={model_info.slug}:{mode} ({time.monotonic() - t_start:.2f}s): {exc}"
             )
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        active_tracker.record_activity(
+            tracked.id, chars=len(res["text"]) + len(res["thoughts"])
+        )
+        active_tracker.finish(tracked.id, state="done")
 
         tool_calls = (
             parse_tool_calls(

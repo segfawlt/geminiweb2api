@@ -82,6 +82,9 @@ async def _cmd_doctor(max_index: int) -> int:
             if "error" in acct:
                 print(f"   /u/{idx}: unavailable ({acct['error']})")
                 continue
+            if "duplicate_of" in acct:
+                print(f"   /u/{idx}: same as /u/{acct['duplicate_of']} ({acct['email']})")
+                continue
             ok_count += 1
             models = ", ".join(f"{m['slug']} ({m['display_name']})" for m in acct["models"])
             print(f"   /u/{idx}: {acct['email']} -> [{models}]")
@@ -91,7 +94,7 @@ async def _cmd_doctor(max_index: int) -> int:
     if ok_count == 0:
         print("   FAIL: No signed-in Gemini Web accounts responded.", file=sys.stderr)
         return 1
-    print(f"OK: {ok_count} signed-in account(s) ready.")
+    print(f"OK: {ok_count} unique signed-in account(s) ready.")
     return 0
 
 
@@ -161,6 +164,9 @@ async def _cmd_accounts(max_index: int) -> int:
             idx = acct["account"]
             if "error" in acct:
                 print(f"/u/{idx}: error ({acct['error']})")
+                continue
+            if "duplicate_of" in acct:
+                print(f"/u/{idx}: same as /u/{acct['duplicate_of']} ({acct['email']})")
                 continue
             models = ", ".join(f"{m['slug']} ({m['display_name']})" for m in acct["models"])
             print(f"/u/{idx}: {acct['email']} -> [{models}]")

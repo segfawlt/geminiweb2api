@@ -42,6 +42,17 @@ def default_temporary() -> bool:
     )
 
 
+def default_idle_timeout() -> float:
+    """Seconds of stream silence allowed before aborting a stalled response (0 disables)."""
+    raw = os.getenv("GEMINI_IDLE_TIMEOUT", "30").strip()
+    if not raw:
+        return 30.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 30.0
+
+
 @dataclass
 class AccountSession:
     """Cached auth token and discovered models for a specific `/u/<index>/` account."""
@@ -51,6 +62,7 @@ class AccountSession:
     models: list[ModelInfo]
     email_hint: str | None
     initialized_at: float
+    final_url: str = ""
 
 
 class GeminiWebClient:
@@ -62,12 +74,16 @@ class GeminiWebClient:
         cookies_file: Path | None = None,
         cookies_db: Path | None = None,
         timeout: float = 180.0,
+        idle_timeout: float | None = None,
     ) -> None:
         env_acct = os.getenv("GEMINI_ACCOUNT_INDEX", "4").strip()
         self.default_account = default_account if default_account is not None else int(env_acct)
         self.cookies_file = cookies_file
         self.cookies_db = cookies_db
         self.timeout = timeout
+        self.idle_timeout = (
+            default_idle_timeout() if idle_timeout is None else max(0.0, float(idle_timeout))
+        )
 
         self._sessions: dict[SourceKey, creq.AsyncSession] = {}
         self._accounts: dict[tuple[SourceKey, int], AccountSession] = {}
@@ -174,6 +190,7 @@ class GeminiWebClient:
                         models=models,
                         email_hint=email_hint,
                         initialized_at=time.time(),
+                        final_url=str(page.url),
                     )
                     self._accounts[cache_key] = info
                     return info
@@ -206,6 +223,7 @@ class GeminiWebClient:
     ) -> list[dict[str, Any]]:
         """Probe `/u/0..max_index-1` and report signed-in accounts and models."""
         results: list[dict[str, Any]] = []
+        seen_emails: dict[str, int] = {}
         for idx in range(max_index):
             try:
                 info = await self.ensure_account(
@@ -213,20 +231,25 @@ class GeminiWebClient:
                     cookies_file=cookies_file,
                     cookies_db=cookies_db,
                 )
-                results.append(
-                    {
-                        "account": idx,
-                        "email": info.email_hint or "unknown",
-                        "models": [
-                            {
-                                "slug": m.slug,
-                                "display_name": m.display_name,
-                                "model_id": m.model_id,
-                            }
-                            for m in info.models
-                        ],
-                    }
-                )
+                email = info.email_hint or "unknown"
+                item: dict[str, Any] = {
+                    "account": idx,
+                    "email": email,
+                    "models": [
+                        {
+                            "slug": m.slug,
+                            "display_name": m.display_name,
+                            "model_id": m.model_id,
+                        }
+                        for m in info.models
+                    ],
+                }
+                if email != "unknown":
+                    if email in seen_emails:
+                        item["duplicate_of"] = seen_emails[email]
+                    else:
+                        seen_emails[email] = idx
+                results.append(item)
             except Exception as exc:
                 results.append({"account": idx, "error": str(exc), "models": []})
         return results
@@ -298,13 +321,39 @@ class GeminiWebClient:
                 parser = IncrementalStreamParser()
                 utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
                 got_chunk = False
+                raw_iter = resp.aiter_content().__aiter__()
+                last_output_mono = time.monotonic()
 
-                async for raw_bytes in resp.aiter_content():
+                while True:
+                    if self.idle_timeout > 0:
+                        remaining = self.idle_timeout - (time.monotonic() - last_output_mono)
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"Gemini Web stream stalled on /u/{acct} ({model_info.slug}:{mode}) "
+                                f"— no output for {self.idle_timeout:.0f}s."
+                            )
+                        try:
+                            raw_bytes = await asyncio.wait_for(raw_iter.__anext__(), timeout=remaining)
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError as exc:
+                            raise TimeoutError(
+                                f"Gemini Web stream stalled on /u/{acct} ({model_info.slug}:{mode}) "
+                                f"— no output for {self.idle_timeout:.0f}s."
+                            ) from exc
+                    else:
+                        try:
+                            raw_bytes = await raw_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+
                     if not raw_bytes:
                         continue
                     text_part = utf8_decoder.decode(raw_bytes, final=False)
                     for delta in parser.feed(text_part):
                         got_chunk = True
+                        if delta.thoughts_delta or delta.text_delta:
+                            last_output_mono = time.monotonic()
                         yield delta
 
                 tail = utf8_decoder.decode(b"", final=True)
