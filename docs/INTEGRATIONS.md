@@ -107,7 +107,17 @@ for chunk in stream:
 
 ## Antigravity / MCP Harnesses (`geminiweb2api mcp`)
 
-Register `geminiweb2api` as a stdio MCP server (Antigravity, Claude Code, Cursor, OpenCode) so agents get native `gemini_task`, `gemini_chat`, `gemini_models`, and `gemini_reset_session` tools without `curl`:
+Register `geminiweb2api` as a stdio MCP server so agents get native `gemini_task`, `gemini_chat`, `gemini_models`, and `gemini_reset_session` tools without `curl`:
+
+**One-liner across supported agents (`add-mcp`):**
+
+```bash
+npx -y add-mcp "geminiweb2api mcp" --name gemini-web -g
+```
+
+This automatically detects and configures Antigravity, Claude Code, Cursor, OpenCode, Codex, Gemini CLI, and VS Code (pass `-a <agent>` to target a specific harness).
+
+**Manual JSON fallback (no Node.js required):**
 
 ```json
 {

@@ -34,6 +34,7 @@ What `install.sh` does:
 `geminiweb2api` leaves cookie extraction to you or your agent because browser profile paths and storage encryption differ across operating systems.
 
 - **Full `.google.com` jar required:** Multi-account Gemini Web authentication requires the full `.google.com` cookie jar, excluding `__Host-*` host-only cookies. One or two cookies alone are not enough.
+- **Keep the donor browser closed:** Always sign in using a dedicated browser profile and close that browser completely before running `geminiweb2api`. Sharing an active profile rotates `__Secure-1PSIDTS` in two places and can trigger Google sign-out. Adding `"browser_profile": "/path/to/profile"` to a `pool.json` entry makes `geminiweb2api` warn when that profile is left open.
 - **Default location:** `~/.config/geminiweb2api/cookies.json` (`chmod 600`):
 
 ```json
@@ -52,7 +53,31 @@ What `install.sh` does:
   - `GEMINI_COOKIES_FILE=/path/to/cookies.json` (also supports Netscape `cookies.txt`)
   - `GEMINI_COOKIES_DB=/path/to/cookies.sqlite` (reads Firefox/Zen `moz_cookies` directly via a scoped temporary copy)
 
-### Method A — Zen / Firefox SQLite (verified on Linux)
+### Method A — Universal CLI One-Liner (`uvx --with browser-cookie3`)
+
+Works across Chrome, Chromium, Brave, Edge, Firefox, LibreWolf, Vivaldi, and Safari on Linux, macOS, and Windows (Python 3.12+). Replace `browser_cookie3.chromium` with `browser_cookie3.chrome`, `browser_cookie3.brave`, `browser_cookie3.edge`, or `browser_cookie3.firefox` (or pass `cookie_file="/path/to/cookies.sqlite"` for custom Zen/Firefox profiles):
+
+```bash
+uvx --with browser-cookie3 python -c '
+import json
+from pathlib import Path
+import browser_cookie3
+
+jar = browser_cookie3.chromium(domain_name="google.com")
+cookies = [
+    {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path or "/", "secure": bool(c.secure)}
+    for c in jar if c.name and not c.name.startswith("__Host-")
+]
+assert any(c["name"] == "__Secure-1PSID" for c in cookies), "No __Secure-1PSID found"
+out = Path.home() / ".config/geminiweb2api/cookies.json"
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
+out.chmod(0o600)
+print(f"Exported {len(cookies)} cookies -> {out}")
+'
+```
+
+### Method B — Zen / Firefox SQLite (Zero Extra Packages)
 
 Zen and Firefox lock their live `cookies.sqlite` and often store multiple profile directories. Copy `cookies.sqlite` along with `-wal` and `-shm` into a temporary directory, pick the profile containing `__Secure-1PSID`, and export `host LIKE '%google.com'` excluding `__Host-*`:
 
@@ -95,11 +120,12 @@ for db in candidates:
 
 *(For Firefox profiles, search `~/.mozilla/firefox` on Linux, `~/Library/Application Support/Firefox/Profiles` on macOS, or `%APPDATA%\Mozilla\Firefox\Profiles` on Windows.)*
 
-### Method B — Chrome / Brave / Edge / DevTools
+### Method C — Manual Extension Fallback (Windows Chrome 127+ / Sandboxed Browsers)
 
-1. Sign into `https://gemini.google.com`.
-2. Export `.google.com` cookies as JSON (for example via Cookie-Editor) or Netscape `cookies.txt` (or via Playwright/CDP).
-3. Save the file to `~/.config/geminiweb2api/cookies.json` with `chmod 600` (or point `GEMINI_COOKIES_FILE` to it).
+If Windows Chrome App-Bound Encryption or a Snap/Flatpak sandbox blocks direct decryption:
+
+1. Sign into `https://gemini.google.com` in your dedicated browser profile, then export `.google.com` cookies via **"Get cookies.txt LOCALLY"** (Netscape format) or Cookie-Editor (JSON).
+2. Save the export to `~/.config/geminiweb2api/cookies.json` with `chmod 600` (or point `GEMINI_COOKIES_FILE` to it), then close the browser.
 
 ---
 
@@ -118,6 +144,18 @@ geminiweb2api verify --account 4 --model carbon --mode tasks
 Confirm `doctor` reports `__Secure-1PSID=present` and `verify` exits `0` with `PASS: All verification checks passed.`
 
 *(If developing inside a local clone, also run `uv run pytest -v`.)*
+
+---
+
+## Step 4 — Wire MCP into Any Coding Agent
+
+Once cookies verify, register `geminiweb2api mcp` globally across detected coding harnesses (Antigravity, Claude Code, Cursor, OpenCode, Codex, Gemini CLI, VS Code) with:
+
+```bash
+npx -y add-mcp "geminiweb2api mcp" --name gemini-web -g
+```
+
+Pass `-a <agent>` to target one harness, or see [`docs/INTEGRATIONS.md`](./INTEGRATIONS.md) for the manual JSON snippet and OpenAI-compatible HTTP client configs.
 
 ---
 

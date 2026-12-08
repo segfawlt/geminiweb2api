@@ -30,8 +30,8 @@ Paste this prompt into any coding agent from any working directory:
 ```text
 Install and verify geminiweb2api from https://github.com/segfawlt/geminiweb2api:
 1. Run: curl -fsSL https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.sh | bash
-2. Follow docs/AGENT_SETUP.md to export my .google.com cookies (excluding __Host-*) to ~/.config/geminiweb2api/cookies.json (chmod 600) and run `geminiweb2api doctor` and `geminiweb2api verify`.
-3. Optionally ask if I want to wire http://127.0.0.1:8787/v1 into a harness or add `geminiweb2api mcp`, and follow docs/INTEGRATIONS.md if yes.
+2. Follow docs/AGENT_SETUP.md to export my .google.com cookies (for example via `uvx --with browser-cookie3`, excluding __Host-*) to ~/.config/geminiweb2api/cookies.json (chmod 600) and run `geminiweb2api doctor` and `geminiweb2api verify`.
+3. Optionally ask if I want to wire http://127.0.0.1:8787/v1 into a harness or register the MCP server (`npx -y add-mcp "geminiweb2api mcp" --name gemini-web -g`), following docs/INTEGRATIONS.md if yes.
 ```
 
 ### Install manually
@@ -43,7 +43,7 @@ Requires [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and Pyt
 curl -fsSL https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.sh | bash
 
 # 2. Export .google.com cookies (excluding __Host-*) to ~/.config/geminiweb2api/cookies.json (chmod 600)
-#    See docs/AGENT_SETUP.md for Zen/Firefox SQLite and Chrome/Edge recipes.
+#    Recommended: `uvx --with browser-cookie3` (see docs/AGENT_SETUP.md for browsers & fallbacks)
 
 # 3. Verify accounts, models, and live streaming
 geminiweb2api doctor
@@ -83,7 +83,7 @@ geminiweb2api
 # Headless OpenAI-compatible HTTP server at http://127.0.0.1:8787/v1
 geminiweb2api serve --host 127.0.0.1 --port 8787 --account 4
 
-# Built-in stdio MCP server (Antigravity, Claude Code, Cursor)
+# Built-in stdio MCP server (wire across agents with `npx -y add-mcp "geminiweb2api mcp" --name gemini-web -g`)
 geminiweb2api mcp
 
 # Direct CLI shortcuts (use running server + pool if up, else direct fallback)
