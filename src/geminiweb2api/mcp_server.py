@@ -212,10 +212,13 @@ mcp = FastMCP(
     "geminiweb2api",
     instructions=(
         "Call Gemini Web via the local geminiweb2api server (or direct fallback). "
-        "Choose gemini_chat for deep reasoning / static code inspection (controllable reasoning_effort, "
+        "Models: 'carbon' (flagship, deepest reasoning, default), 'neon' (balanced coding/analysis), "
+        "'4-hydrogen' (fast lightweight), 'auto' (super simple stuff requiring fastest speed). "
+        "No local filesystem, repo, or shell access — paste needed code/context into prompt. "
+        "Use gemini_chat for deep reasoning / static code review (controllable reasoning_effort, "
         "Python-only sandbox, unreliable web search) or gemini_task for reliable web search and "
-        "multi-step Tasks (no reasoning_effort control). Pass session_id to continue a thread; "
-        "temporary=True keeps Gemini sidebar history clean."
+        "multi-step Tasks (no reasoning_effort control). Reuse session_id for follow-ups and batch "
+        "questions cleanly (deep/task runs take 15-120s)."
     ),
 )
 
@@ -231,9 +234,10 @@ async def gemini_task(
 ) -> str:
     """Run Gemini Web Tasks mode (reliable web search and multi-step execution; cannot force reasoning effort).
 
-    Best for live research, web verification, and multi-step tasks. Supports multi-turn
-    continuity via session_id. Uses your configured history/temporary mode by default
-    (pass temporary=True/False to override).
+    Models: 'carbon' (flagship, default), 'neon' (balanced), '4-hydrogen' (fast),
+    'auto' (super simple stuff requiring fastest speed). Gemini Web has no local file or
+    shell access — include needed context in prompt, reuse session_id for follow-ups, and
+    use configured history/temporary mode by default (pass temporary=True/False to override).
     """
     thoughts, text = await collect_via_server_or_direct(
         prompt=prompt,
@@ -260,10 +264,11 @@ async def gemini_chat(
 ) -> str:
     """Run Gemini Web Chat mode with controllable reasoning_effort (low/medium/high).
 
-    Web search may not trigger reliably; can only execute Python sandbox snippets (cannot run
-    shell commands, tests, or arbitrary tools). Best for static code inspection without running
-    tests, architecture review, and reasoning-heavy Q&A. Supports multi-turn session_id and
-    uses your configured history/temporary mode by default (pass temporary=True/False to override).
+    Models: 'carbon' (flagship, default), 'neon' (balanced), '4-hydrogen' (fast),
+    'auto' (super simple stuff requiring fastest speed). No local file or shell access
+    (include code/context in prompt); Python-only sandbox and unreliable web search. Best for
+    static code inspection, architecture review, and reasoning-heavy Q&A. Reuse session_id
+    for multi-turn context; uses configured history/temporary mode by default.
     """
     thoughts, text = await collect_via_server_or_direct(
         prompt=prompt,

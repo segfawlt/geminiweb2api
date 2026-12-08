@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,6 +32,9 @@ class PoolEntry:
     cookies_db: str | None = None
     enabled: bool = True
     label: str = ""
+    email: str = ""
+    models: list[str] = field(default_factory=list)
+    browser_profile: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +44,9 @@ class PoolEntry:
             "cookies_db": self.cookies_db,
             "enabled": self.enabled,
             "label": self.label,
+            "email": self.email,
+            "models": list(self.models),
+            "browser_profile": self.browser_profile,
         }
 
     @classmethod
@@ -52,6 +58,9 @@ class PoolEntry:
             cookies_db=data.get("cookies_db") or None,
             enabled=bool(data.get("enabled", True)),
             label=str(data.get("label") or ""),
+            email=str(data.get("email") or ""),
+            models=[str(m) for m in (data.get("models") or []) if m],
+            browser_profile=data.get("browser_profile") or None,
         )
 
 
@@ -216,10 +225,20 @@ class AccountPool:
         label: str = "",
         entry_id: str | None = None,
         enabled: bool = True,
+        email: str = "",
+        models: list[str] | None = None,
+        browser_profile: str | None = None,
     ) -> PoolEntry:
         c_file = cookies_file.strip() if isinstance(cookies_file, str) and cookies_file.strip() else None
         c_db = cookies_db.strip() if isinstance(cookies_db, str) and cookies_db.strip() else None
+        c_prof = (
+            browser_profile.strip()
+            if isinstance(browser_profile, str) and browser_profile.strip()
+            else None
+        )
         clean_label = label.strip()
+        clean_email = email.strip()
+        clean_models = [str(m) for m in (models or []) if m]
 
         if entry_id:
             existing = self.get_entry(entry_id)
@@ -229,6 +248,12 @@ class AccountPool:
                 existing.cookies_db = c_db
                 existing.label = clean_label
                 existing.enabled = enabled
+                if clean_email:
+                    existing.email = clean_email
+                if models is not None:
+                    existing.models = clean_models
+                if c_prof is not None:
+                    existing.browser_profile = c_prof
                 return existing
             new_id = entry_id
         else:
@@ -241,6 +266,9 @@ class AccountPool:
             cookies_db=c_db,
             enabled=enabled,
             label=clean_label,
+            email=clean_email,
+            models=clean_models,
+            browser_profile=c_prof,
         )
         self.entries.append(entry)
         return entry

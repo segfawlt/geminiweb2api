@@ -1,12 +1,19 @@
 """Unit tests for geminiweb2api.cookies."""
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from geminiweb2api.cookies import inspect_cookie_source, load_google_cookies, resolve_cookie_source
+from geminiweb2api.cookies import (
+    detect_running_browser_profile,
+    format_browser_running_warning,
+    inspect_cookie_source,
+    load_google_cookies,
+    resolve_cookie_source,
+)
 
 
 def test_json_cookies_filters_google_and_skips_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,3 +95,47 @@ def test_missing_cookie_source_raises_clear_error(tmp_path: Path, monkeypatch: p
 
     with pytest.raises(FileNotFoundError, match="GEMINI_COOKIES_FILE"):
         resolve_cookie_source()
+
+
+def test_detect_running_browser_profile_firefox_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prof = tmp_path / "zen-prof"
+    prof.mkdir()
+    db_path = prof / "cookies.sqlite"
+    db_path.write_text("", encoding="utf-8")
+    live_pid = os.getpid()
+    (prof / "lock").symlink_to(f"192.168.1.12:+{live_pid}")
+
+    monkeypatch.setattr("geminiweb2api.cookies._read_proc_comm", lambda _pid: "zen-bin")
+    status = detect_running_browser_profile(cookies_db=db_path)
+    assert status is not None
+    assert status.running is True
+    assert status.browser == "zen-bin"
+    assert status.pid == live_pid
+    assert "Browser running (zen-bin" in format_browser_running_warning(status)
+    assert "close the browser before running the server" in format_browser_running_warning(status)
+
+    monkeypatch.setattr("geminiweb2api.cookies._read_proc_comm", lambda _pid: "python3")
+    assert detect_running_browser_profile(cookies_db=db_path) is None
+
+    (prof / "lock").unlink()
+    (prof / "lock").symlink_to("192.168.1.10:+99999999")
+    monkeypatch.setattr("geminiweb2api.cookies._is_pid_alive", lambda _pid: False)
+    assert detect_running_browser_profile(cookies_db=db_path) is None
+
+
+def test_detect_running_browser_profile_chromium_parent_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_data = tmp_path / "chromium"
+    default_prof = user_data / "Default"
+    default_prof.mkdir(parents=True)
+    live_pid = os.getpid()
+    (user_data / "SingletonLock").symlink_to(f"archbox-{live_pid}")
+
+    monkeypatch.setattr("geminiweb2api.cookies._read_proc_comm", lambda _pid: "chromium")
+    from_root = detect_running_browser_profile(browser_profile=user_data)
+    from_default = detect_running_browser_profile(browser_profile=default_prof)
+    assert from_root is not None and from_root.browser == "chromium" and from_root.pid == live_pid
+    assert from_default is not None and from_default.profile_dir == str(user_data)

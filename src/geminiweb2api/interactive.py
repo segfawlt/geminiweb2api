@@ -17,7 +17,8 @@ from rich.console import Console
 from rich.panel import Panel
 
 from geminiweb2api.client import GeminiWebClient
-from geminiweb2api.pool import AccountPool
+from geminiweb2api.cookies import detect_running_browser_profile, format_browser_running_warning
+from geminiweb2api.pool import AccountPool, PoolEntry
 from geminiweb2api.server import create_app
 
 
@@ -105,6 +106,7 @@ class InteractiveSession:
         default_account: int = 4,
         pool: AccountPool | None = None,
         auto_start: bool = True,
+        auto_probe: bool | None = None,
         prompter: Prompter | None = None,
         console: Console | None = None,
     ) -> None:
@@ -113,6 +115,7 @@ class InteractiveSession:
         self.default_account = default_account
         self.pool = pool or AccountPool.load(default_account=default_account)
         self.auto_start = auto_start
+        self.auto_probe = auto_start if auto_probe is None else auto_probe
         self.prompter: Prompter = prompter or QuestionaryPrompter()
         self.console = console or Console()
         self.client = GeminiWebClient(default_account=self.pool.active_entry().account)
@@ -179,6 +182,32 @@ class InteractiveSession:
         self._uvicorn_server = None
         self._server_task = None
 
+    async def _refresh_entry_metadata(self, entry: PoolEntry, *, save: bool = True) -> bool:
+        try:
+            session = await asyncio.wait_for(
+                self.client.ensure_account(
+                    account=entry.account,
+                    cookies_file=entry.cookies_file,
+                    cookies_db=entry.cookies_db,
+                ),
+                timeout=5.0,
+            )
+        except Exception:
+            return False
+
+        new_email = session.email_hint or entry.email
+        new_models = [m.slug for m in session.models]
+        if new_email == entry.email and new_models == entry.models:
+            return False
+
+        entry.email = new_email
+        entry.models = new_models
+        if new_models:
+            self._model_summaries[entry.id] = ", ".join(new_models)
+        if save:
+            self.pool.save()
+        return True
+
     def _render_screen_header(self, subtitle: str = "") -> None:
         self.console.clear()
         active = self.pool.active_entry()
@@ -188,13 +217,23 @@ class InteractiveSession:
         ) or "none"
         state = "[green]RUNNING[/green]" if self._server_running() else "[red]STOPPED[/red]"
         hist_mode = "temporary" if (self.pool.temporary_chat and self.pool.temporary_tasks) else "saved"
+        active_detail = f"/u/{active.account} · {active.email}" if active.email else f"/u/{active.account}"
+        active_models = self._model_summaries.get(active.id) or ", ".join(active.models)
         body = (
             f"Server: [bold]http://{self.host}:{self.port}/v1[/bold]  [{state}]\n"
-            f"Active: [cyan]{active.id}[/cyan] (/u/{active.account})   "
+            f"Active: [cyan]{active.id}[/cyan] ({active_detail})   "
             f"Strategy: [yellow]{self.pool.strategy}[/yellow]\n"
             f"Pool ({len(enabled)}/{len(self.pool.entries)}): {pool_list}   "
             f"History: [cyan]{hist_mode}[/cyan]"
         )
+        if active_models:
+            body += f"\nModels: [dim]{active_models}[/dim]"
+        lock = detect_running_browser_profile(
+            cookies_db=active.cookies_db,
+            browser_profile=active.browser_profile,
+        )
+        if lock is not None:
+            body += f"\n[bold yellow]WARN: {format_browser_running_warning(lock)}[/bold yellow]"
         if subtitle:
             body += f"\n[bold]{subtitle}[/bold]"
         self.console.print(Panel(body, title="geminiweb2api", border_style="cyan"))
@@ -209,9 +248,10 @@ class InteractiveSession:
         act = "*" if entry.id == self.pool.active_id else " "
         pool_state = "on" if entry.enabled else "off"
         source = entry.label or (entry.cookies_file or entry.cookies_db or "default")
-        models = self._model_summaries.get(entry.id, "")
+        acct_part = f"/u/{entry.account} · {entry.email}" if entry.email else f"/u/{entry.account}"
+        models = self._model_summaries.get(entry.id) or ", ".join(entry.models)
         suffix = f"  [{models}]" if models else ""
-        return f"{act} [{pool_state}] {entry.id} (/u/{entry.account}) — {source}{suffix}"
+        return f"{act} [{pool_state}] {entry.id} ({acct_part}) — {source}{suffix}"
 
     async def _watch_logs(self) -> None:
         self._render_screen_header("Live Server Logs (press Esc or Backspace to return)")
@@ -252,6 +292,8 @@ class InteractiveSession:
             return
 
         chosen = self.pool.set_active(selected)
+        if self.auto_probe and (not chosen.email or not chosen.models):
+            await self._refresh_entry_metadata(chosen, save=False)
         self.pool.save()
         self._emit_log(f"Switched active account -> {chosen.id} (/u/{chosen.account})")
         self._notice = f"Switched active account to {chosen.id} (/u/{chosen.account})."
@@ -271,13 +313,16 @@ class InteractiveSession:
             return
 
         added = 0
+        updated = 0
         for item in accounts:
             acct = item["account"]
             if "error" in item:
                 self.console.print(f"  /u/{acct}: [dim]unavailable ({item['error']})[/dim]")
                 continue
-            slugs = ", ".join(m["slug"] for m in item["models"])
-            self.console.print(f"  /u/{acct}: {item['email']} -> [{slugs}]")
+            email_hint = str(item.get("email") or "")
+            model_slugs = [m["slug"] for m in item["models"]]
+            slugs = ", ".join(model_slugs)
+            self.console.print(f"  /u/{acct}: {email_hint} -> [{slugs}]")
 
             matches = [
                 e
@@ -292,15 +337,22 @@ class InteractiveSession:
                     cookies_file=active.cookies_file,
                     cookies_db=active.cookies_db,
                     enabled=False,
+                    email=email_hint,
+                    models=model_slugs,
                 )
                 self._model_summaries[entry.id] = slugs
                 added += 1
             else:
                 for entry in matches:
+                    if (email_hint and entry.email != email_hint) or entry.models != model_slugs:
+                        entry.email = email_hint or entry.email
+                        entry.models = list(model_slugs)
+                        updated += 1
                     self._model_summaries[entry.id] = slugs
 
-        if added:
+        if added or updated:
             self.pool.save()
+        if added:
             self._emit_log(f"Probed and added {added} account(s) to pool (disabled by default).")
             self._notice = f"Added {added} discovered account(s) to pool."
         await self.prompter.wait_back("\nPress Esc or Backspace to return...")
@@ -344,6 +396,8 @@ class InteractiveSession:
                     label=label.strip(),
                     enabled=True,
                 )
+                if self.auto_probe:
+                    await self._refresh_entry_metadata(entry, save=False)
                 self.pool.save()
                 self._emit_log(f"Added pool entry {entry.id} (/u/{entry.account})")
                 self._notice = f"Added {entry.id} (/u/{entry.account}) to pool."
@@ -409,6 +463,10 @@ class InteractiveSession:
     async def run(self) -> int:
         if self.auto_start:
             await self._start_server()
+        if self.auto_probe:
+            active = self.pool.active_entry()
+            if not active.email or not active.models:
+                await self._refresh_entry_metadata(active)
 
         try:
             while True:

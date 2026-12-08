@@ -116,6 +116,7 @@ def test_interactive_autostart_serves_and_exits_cleanly(tmp_path: Path) -> None:
             port=18790,
             pool=pool,
             auto_start=True,
+            auto_probe=False,
             prompter=prompter,
             console=Console(quiet=True),
         )
@@ -153,3 +154,100 @@ def test_interactive_history_menu_persists_per_mode_temporary(tmp_path: Path, mo
     assert reloaded.temporary_tasks is False
     assert reloaded.temporary_for_mode("chat") is False
     assert reloaded.temporary_for_mode("tasks") is False
+
+
+def test_interactive_displays_and_probes_email_and_models(tmp_path: Path) -> None:
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=0, config_path=pool_path)
+    pool.active_entry().email = "ca***@gmail.com"
+    pool.active_entry().models = ["auto"]
+
+    console = Console(record=True, width=120)
+    prompter = ScriptedPrompter(
+        [
+            ("select", "pool"),
+            ("select", "probe"),
+            ("wait_back", None),
+            ("select", "back"),
+            ("select", "quit"),
+        ]
+    )
+    session = InteractiveSession(
+        pool=pool,
+        auto_start=False,
+        prompter=prompter,
+        console=console,
+    )
+
+    label_before = session._format_entry_label("u0")
+    assert "ca***@gmail.com" in label_before
+    assert "[auto]" in label_before
+
+    async def fake_list_accounts(max_index: int = 5, **kwargs):
+        return [
+            {
+                "account": 0,
+                "email": "ca***@gmail.com",
+                "models": [{"slug": "auto"}],
+            },
+            {
+                "account": 1,
+                "email": "gi***@gmail.com",
+                "models": [
+                    {"slug": "auto"},
+                    {"slug": "4-hydrogen"},
+                    {"slug": "neon"},
+                    {"slug": "carbon"},
+                ],
+            },
+        ]
+
+    session.client.list_accounts = fake_list_accounts  # type: ignore[method-assign]
+    rc = asyncio.run(session.run())
+    assert rc == 0
+
+    rendered = console.export_text()
+    assert "ca***@gmail.com" in rendered
+    assert "Models: auto" in rendered
+
+    reloaded = AccountPool.load(default_account=0, config_path=pool_path)
+    u0 = reloaded.get_entry("u0")
+    u1 = reloaded.get_entry("u1")
+    assert u0 is not None and u0.email == "ca***@gmail.com" and u0.models == ["auto"]
+    assert u1 is not None and u1.email == "gi***@gmail.com"
+    assert u1.models == ["auto", "4-hydrogen", "neon", "carbon"]
+    assert "gi***@gmail.com" in session._format_entry_label("u1")
+    assert "[auto, 4-hydrogen, neon, carbon]" in session._format_entry_label("u1")
+
+
+def test_interactive_warns_when_browser_profile_running(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from geminiweb2api.cookies import BrowserLockStatus
+
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=0, config_path=pool_path)
+    pool.active_entry().browser_profile = str(tmp_path / "chromium")
+
+    monkeypatch.setattr(
+        "geminiweb2api.interactive.detect_running_browser_profile",
+        lambda **_kwargs: BrowserLockStatus(
+            running=True,
+            browser="chromium",
+            pid=4242,
+            profile_dir=str(tmp_path / "chromium"),
+            lock_path=str(tmp_path / "chromium" / "SingletonLock"),
+        ),
+    )
+    console = Console(record=True, width=120)
+    session = InteractiveSession(
+        pool=pool,
+        auto_start=False,
+        prompter=ScriptedPrompter([("select", "quit")]),
+        console=console,
+    )
+    rc = asyncio.run(session.run())
+    assert rc == 0
+    rendered = console.export_text()
+    assert "WARN: Browser running (chromium, PID 4242)" in rendered
+    assert "close the browser before running the server" in rendered

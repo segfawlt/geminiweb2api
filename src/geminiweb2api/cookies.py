@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -182,3 +184,138 @@ def load_google_cookies(
             secure=is_secure,
         )
     return jar
+
+
+_BROWSER_COMM_TOKENS = (
+    "firefox",
+    "zen",
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "chromium",
+    "chrome",
+    "brave",
+    "vivaldi",
+    "edge",
+    "msedge",
+    "opera",
+    "gecko",
+)
+
+
+@dataclass(frozen=True)
+class BrowserLockStatus:
+    """Live browser profile lock status detected from Firefox/Chromium lock symlinks."""
+
+    running: bool
+    browser: str
+    pid: int | None
+    profile_dir: str
+    lock_path: str
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_proc_comm(pid: int) -> str | None:
+    if not Path("/proc").is_dir():
+        return None
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip().lower()
+    except OSError:
+        return None
+
+
+def _looks_like_browser(comm: str) -> bool:
+    low = comm.lower()
+    return any(tok in low for tok in _BROWSER_COMM_TOKENS)
+
+
+def _parse_lock_pid(target: str, family: str) -> int | None:
+    pattern = r":\+(\d+)$" if family == "firefox" else r"-(\d+)$"
+    match = re.search(pattern, target.strip())
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _candidate_profile_dirs(
+    cookies_db: Path | str | None = None,
+    browser_profile: Path | str | None = None,
+) -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            dirs.append(p)
+
+    if browser_profile:
+        prof = Path(browser_profile).expanduser()
+        base = prof.parent if prof.is_file() else prof
+        _add(base)
+        _add(base.parent)
+
+    if cookies_db:
+        db = Path(cookies_db).expanduser()
+        _add(db.parent)
+        _add(db.parent.parent)
+
+    return dirs
+
+
+def detect_running_browser_profile(
+    *,
+    cookies_db: Path | str | None = None,
+    browser_profile: Path | str | None = None,
+) -> BrowserLockStatus | None:
+    """Detect if a Firefox/Zen or Chromium-family browser currently locks this profile."""
+    for candidate in _candidate_profile_dirs(cookies_db=cookies_db, browser_profile=browser_profile):
+        if not candidate.is_dir():
+            continue
+        for lock_name, family, fallback_name in (
+            ("lock", "firefox", "firefox"),
+            ("SingletonLock", "chromium", "chromium"),
+        ):
+            lock_path = candidate / lock_name
+            if not lock_path.is_symlink():
+                continue
+            try:
+                target = os.readlink(lock_path)
+            except OSError:
+                continue
+            pid = _parse_lock_pid(target, family)
+            if pid is None or not _is_pid_alive(pid):
+                continue
+            comm = _read_proc_comm(pid)
+            if comm is not None and not _looks_like_browser(comm):
+                continue
+            return BrowserLockStatus(
+                running=True,
+                browser=comm or fallback_name,
+                pid=pid,
+                profile_dir=str(candidate),
+                lock_path=str(lock_path),
+            )
+    return None
+
+
+def format_browser_running_warning(lock: BrowserLockStatus) -> str:
+    """Return a concise user-facing warning when a backing browser profile is running."""
+    return (
+        f"Browser running ({lock.browser}, PID {lock.pid}) — "
+        "close the browser before running the server to avoid Google sign-out."
+    )

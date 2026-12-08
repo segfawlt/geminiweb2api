@@ -87,5 +87,13 @@ def test_prefix_matching_across_three_turns(tmp_path: Path) -> None:
 
 def test_mcp_server_registers_expected_tools() -> None:
     tools = asyncio.run(mcp.list_tools())
-    names = {t.name for t in tools}
-    assert {"gemini_task", "gemini_chat", "gemini_models", "gemini_reset_session"} <= names
+    by_name = {t.name: t for t in tools}
+    assert {"gemini_task", "gemini_chat", "gemini_models", "gemini_reset_session"} <= set(by_name)
+
+    instructions = mcp.instructions or ""
+    for token in ("carbon", "neon", "4-hydrogen", "auto", "fastest speed", "session_id"):
+        assert token in instructions
+
+    for tool_name in ("gemini_chat", "gemini_task"):
+        desc = by_name[tool_name].description or ""
+        assert "auto" in desc and "fastest speed" in desc

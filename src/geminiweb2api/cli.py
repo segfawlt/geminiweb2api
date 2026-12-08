@@ -9,11 +9,17 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import uvicorn
 
 from geminiweb2api.client import GeminiWebClient
-from geminiweb2api.cookies import inspect_cookie_source
+from geminiweb2api.cookies import (
+    BrowserLockStatus,
+    detect_running_browser_profile,
+    format_browser_running_warning,
+    inspect_cookie_source,
+)
 from geminiweb2api.mcp_server import (
     _server_headers,
     collect_via_server_or_direct,
@@ -26,6 +32,23 @@ from geminiweb2api.pool import AccountPool
 from geminiweb2api.protocol import parse_model_spec, resolve_model
 from geminiweb2api.server import create_app
 from geminiweb2api.sessions import SessionStore
+
+
+def _check_active_browser_lock(
+    cookies_db: str | Path | None = None,
+) -> BrowserLockStatus | None:
+    if cookies_db is not None:
+        hit = detect_running_browser_profile(cookies_db=cookies_db)
+        if hit is not None:
+            return hit
+    try:
+        active = AccountPool.load().active_entry()
+    except Exception:
+        return None
+    return detect_running_browser_profile(
+        cookies_db=active.cookies_db,
+        browser_profile=active.browser_profile,
+    )
 
 
 async def _cmd_doctor(max_index: int) -> int:
@@ -45,6 +68,9 @@ async def _cmd_doctor(max_index: int) -> int:
             "   WARN: __Secure-1PSID not found; Gemini Web auth will likely fail.",
             file=sys.stderr,
         )
+    lock = _check_active_browser_lock(meta["path"] if meta["source_type"] == "sqlite" else None)
+    if lock is not None:
+        print(f"   WARN: {format_browser_running_warning(lock)}", file=sys.stderr)
 
     print(f"2. Probing /u/0..{max_index - 1} accounts...")
     client = GeminiWebClient()
@@ -372,6 +398,9 @@ def main(argv: list[str] | None = None) -> int:
             InteractiveSession(host=host, port=port, default_account=account).run()
         )
     if args.command == "serve":
+        lock = _check_active_browser_lock()
+        if lock is not None:
+            print(f"WARN: {format_browser_running_warning(lock)}", file=sys.stderr)
         app = create_app(default_account=args.account)
         uvicorn.run(app, host=args.host, port=args.port)
         return 0

@@ -82,3 +82,29 @@ def test_temporary_settings_persist_and_env_override(tmp_path: Path, monkeypatch
     assert reloaded.temporary_for_mode("tasks") is False
     monkeypatch.setenv("GEMINI_TEMPORARY_CHAT", "true")
     assert reloaded.temporary_for_mode("chat") is True
+
+
+def test_email_and_models_round_trip_and_backwards_compat(tmp_path: Path) -> None:
+    pool_file = tmp_path / "pool.json"
+    pool_file.write_text(
+        '{"active_id": "u0", "strategy": "single", "entries": [{"id": "u0", "account": 0}]}\n',
+        encoding="utf-8",
+    )
+
+    loaded = AccountPool.load(config_path=pool_file)
+    assert loaded.active_entry().email == ""
+    assert loaded.active_entry().models == []
+
+    loaded.add_entry(
+        account=1,
+        label="pro",
+        email="gi***@gmail.com",
+        models=["auto", "4-hydrogen", "neon", "carbon"],
+    )
+    loaded.save()
+
+    reloaded = AccountPool.load(config_path=pool_file)
+    added = reloaded.get_entry("pro-u1")
+    assert added is not None
+    assert added.email == "gi***@gmail.com"
+    assert added.models == ["auto", "4-hydrogen", "neon", "carbon"]
