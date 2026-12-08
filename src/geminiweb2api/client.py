@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import json
 import os
 import time
@@ -53,6 +54,17 @@ def default_idle_timeout() -> float:
         return 30.0
 
 
+def default_max_concurrency() -> int:
+    """Max concurrent streams allowed per Google account (<= 0 disables queuing)."""
+    raw = os.getenv("GEMINI_MAX_CONCURRENCY", "2").strip()
+    if not raw:
+        return 2
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 2
+
+
 @dataclass
 class AccountSession:
     """Cached auth token and discovered models for a specific `/u/<index>/` account."""
@@ -75,6 +87,7 @@ class GeminiWebClient:
         cookies_db: Path | None = None,
         timeout: float = 180.0,
         idle_timeout: float | None = None,
+        max_concurrency: int | None = None,
     ) -> None:
         env_acct = os.getenv("GEMINI_ACCOUNT_INDEX", "4").strip()
         self.default_account = default_account if default_account is not None else int(env_acct)
@@ -84,10 +97,16 @@ class GeminiWebClient:
         self.idle_timeout = (
             default_idle_timeout() if idle_timeout is None else max(0.0, float(idle_timeout))
         )
+        self.max_concurrency = (
+            default_max_concurrency()
+            if max_concurrency is None
+            else max(0, int(max_concurrency))
+        )
 
         self._sessions: dict[SourceKey, creq.AsyncSession] = {}
         self._accounts: dict[tuple[SourceKey, int], AccountSession] = {}
         self._locks: dict[tuple[SourceKey, int], asyncio.Lock] = {}
+        self._semaphores: dict[tuple[SourceKey, int], asyncio.Semaphore] = {}
         self._global_lock = asyncio.Lock()
 
     def _source_key(
@@ -125,6 +144,14 @@ class GeminiWebClient:
         if lock_key not in self._locks:
             self._locks[lock_key] = asyncio.Lock()
         return self._locks[lock_key]
+
+    def _account_semaphore(self, key: SourceKey, account: int) -> asyncio.Semaphore | None:
+        if self.max_concurrency <= 0:
+            return None
+        sem_key = (key, account)
+        if sem_key not in self._semaphores:
+            self._semaphores[sem_key] = asyncio.Semaphore(self.max_concurrency)
+        return self._semaphores[sem_key]
 
     async def ensure_account(
         self,
@@ -272,101 +299,118 @@ class GeminiWebClient:
         """Stream incremental thinking and text deltas from Gemini Web."""
         acct = self.default_account if account is None else account
         use_temp = default_temporary() if temporary is None else temporary
+        key, _c_file, _c_db = self._source_key(cookies_file, cookies_db)
+        sem = self._account_semaphore(key, acct)
 
-        for attempt in range(2):
-            acct_info = await self.ensure_account(
-                acct,
-                force_refresh=(attempt > 0),
-                cookies_file=cookies_file,
-                cookies_db=cookies_db,
-            )
-            model_info = resolve_model(acct_info.models, model)
-            headers, inner_json = build_generate_request(
-                prompt=prompt,
-                model=model_info,
-                mode=mode,
-                extended_thinking=extended_thinking,
-                cid=cid,
-                rid=rid,
-                rcid=rcid,
-                context=context,
-                temporary=use_temp,
-            )
-            headers["Referer"] = app_url(acct)
-            data = {
-                "at": acct_info.access_token,
-                "f.req": json.dumps([None, inner_json], separators=(",", ":"), ensure_ascii=False),
-            }
+        async with contextlib.AsyncExitStack() as stack:
+            if sem is not None:
+                await stack.enter_async_context(sem)
 
-            session = await self._get_session(cookies_file=cookies_file, cookies_db=cookies_db)
-            resp = await session.post(
-                stream_generate_url(acct),
-                params={"hl": "en", "_reqid": "100000", "rt": "c"},
-                headers=headers,
-                data=data,
-                timeout=self.timeout,
-                stream=True,
-            )
+            for attempt in range(2):
+                acct_info = await self.ensure_account(
+                    acct,
+                    force_refresh=(attempt > 0),
+                    cookies_file=cookies_file,
+                    cookies_db=cookies_db,
+                )
+                model_info = resolve_model(acct_info.models, model)
+                headers, inner_json = build_generate_request(
+                    prompt=prompt,
+                    model=model_info,
+                    mode=mode,
+                    extended_thinking=extended_thinking,
+                    cid=cid,
+                    rid=rid,
+                    rcid=rcid,
+                    context=context,
+                    temporary=use_temp,
+                )
+                headers["Referer"] = app_url(acct)
+                data = {
+                    "at": acct_info.access_token,
+                    "f.req": json.dumps([None, inner_json], separators=(",", ":"), ensure_ascii=False),
+                }
 
-            try:
-                if resp.status_code in (401, 403) and attempt == 0:
-                    await resp.aclose()
-                    continue
-                if resp.status_code != 200:
-                    body_preview = (await resp.atext())[:300]
-                    raise RuntimeError(
-                        f"StreamGenerate failed on /u/{acct}: HTTP {resp.status_code} {body_preview}"
-                    )
+                session = await self._get_session(cookies_file=cookies_file, cookies_db=cookies_db)
+                resp = await session.post(
+                    stream_generate_url(acct),
+                    params={"hl": "en", "_reqid": "100000", "rt": "c"},
+                    headers=headers,
+                    data=data,
+                    timeout=self.timeout,
+                    stream=True,
+                )
 
-                parser = IncrementalStreamParser()
-                utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-                got_chunk = False
-                raw_iter = resp.aiter_content().__aiter__()
-                last_output_mono = time.monotonic()
-
-                while True:
-                    if self.idle_timeout > 0:
-                        remaining = self.idle_timeout - (time.monotonic() - last_output_mono)
-                        if remaining <= 0:
-                            raise TimeoutError(
-                                f"Gemini Web stream stalled on /u/{acct} ({model_info.slug}:{mode}) "
-                                f"— no output for {self.idle_timeout:.0f}s."
-                            )
-                        try:
-                            raw_bytes = await asyncio.wait_for(raw_iter.__anext__(), timeout=remaining)
-                        except StopAsyncIteration:
-                            break
-                        except TimeoutError as exc:
-                            raise TimeoutError(
-                                f"Gemini Web stream stalled on /u/{acct} ({model_info.slug}:{mode}) "
-                                f"— no output for {self.idle_timeout:.0f}s."
-                            ) from exc
-                    else:
-                        try:
-                            raw_bytes = await raw_iter.__anext__()
-                        except StopAsyncIteration:
-                            break
-
-                    if not raw_bytes:
+                yielded_output = False
+                try:
+                    if resp.status_code in (401, 403) and attempt == 0:
+                        await resp.aclose()
                         continue
-                    text_part = utf8_decoder.decode(raw_bytes, final=False)
-                    for delta in parser.feed(text_part):
-                        got_chunk = True
-                        if delta.thoughts_delta or delta.text_delta:
-                            last_output_mono = time.monotonic()
-                        yield delta
+                    if resp.status_code != 200:
+                        body_preview = (await resp.atext())[:300]
+                        raise RuntimeError(
+                            f"StreamGenerate failed on /u/{acct}: HTTP {resp.status_code} {body_preview}"
+                        )
 
-                tail = utf8_decoder.decode(b"", final=True)
-                if tail:
-                    for delta in parser.feed(tail):
-                        got_chunk = True
-                        yield delta
+                    parser = IncrementalStreamParser()
+                    utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                    got_chunk = False
+                    raw_iter = resp.aiter_content().__aiter__()
+                    last_output_mono = time.monotonic()
 
-                if not got_chunk and attempt == 0:
-                    continue
-                return
-            finally:
-                await resp.aclose()
+                    try:
+                        while True:
+                            if self.idle_timeout > 0:
+                                remaining = self.idle_timeout - (time.monotonic() - last_output_mono)
+                                if remaining <= 0:
+                                    raise TimeoutError(
+                                        f"Gemini Web stream stalled on /u/{acct} ({model_info.slug}:{mode}) "
+                                        f"— no output for {self.idle_timeout:.0f}s."
+                                    )
+                                try:
+                                    raw_bytes = await asyncio.wait_for(
+                                        raw_iter.__anext__(), timeout=remaining
+                                    )
+                                except StopAsyncIteration:
+                                    break
+                                except TimeoutError as exc:
+                                    raise TimeoutError(
+                                        f"Gemini Web stream stalled on /u/{acct} ({model_info.slug}:{mode}) "
+                                        f"— no output for {self.idle_timeout:.0f}s."
+                                    ) from exc
+                            else:
+                                try:
+                                    raw_bytes = await raw_iter.__anext__()
+                                except StopAsyncIteration:
+                                    break
+
+                            if not raw_bytes:
+                                continue
+                            text_part = utf8_decoder.decode(raw_bytes, final=False)
+                            for delta in parser.feed(text_part):
+                                got_chunk = True
+                                if delta.thoughts_delta or delta.text_delta:
+                                    last_output_mono = time.monotonic()
+                                    yielded_output = True
+                                yield delta
+
+                        tail = utf8_decoder.decode(b"", final=True)
+                        if tail:
+                            for delta in parser.feed(tail):
+                                got_chunk = True
+                                if delta.thoughts_delta or delta.text_delta:
+                                    yielded_output = True
+                                yield delta
+                    except TimeoutError:
+                        if not yielded_output and attempt == 0:
+                            continue
+                        raise
+
+                    if not got_chunk and attempt == 0:
+                        continue
+                    return
+                finally:
+                    await resp.aclose()
 
     async def generate(
         self,
