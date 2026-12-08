@@ -16,13 +16,21 @@ class ScriptedPrompter:
 
     def __init__(self, actions: list[tuple[str, object]]) -> None:
         self._actions = iter(actions)
+        self.recorded_selects: list[tuple[str, list[tuple[str, str]], dict[str, str] | None]] = []
 
     def _next(self, expected_kind: str):
         kind, val = next(self._actions)
         assert kind == expected_kind, f"Expected prompt {expected_kind!r}, got {kind!r}"
         return val
 
-    async def select(self, message: str, choices: list[tuple[str, str]]) -> str | None:
+    async def select(
+        self,
+        message: str,
+        choices: list[tuple[str, str]],
+        *,
+        hotkeys: dict[str, str] | None = None,
+    ) -> str | None:
+        self.recorded_selects.append((message, choices, hotkeys))
         val = self._next("select")
         valid = {v for _lbl, v in choices}
         assert val in valid, f"{val!r} not in available choices {valid}"
@@ -101,13 +109,19 @@ def test_interactive_autostart_serves_and_exits_cleanly(tmp_path: Path) -> None:
             super().__init__([("select", "quit")])
             self.pool_resp: dict = {}
 
-        async def select(self, message: str, choices: list[tuple[str, str]]) -> str | None:
+        async def select(
+            self,
+            message: str,
+            choices: list[tuple[str, str]],
+            *,
+            hotkeys: dict[str, str] | None = None,
+        ) -> str | None:
             def _fetch() -> dict:
                 with urllib.request.urlopen("http://127.0.0.1:18790/v1/pool", timeout=5) as r:
                     return json.loads(r.read().decode())
 
             self.pool_resp = await asyncio.to_thread(_fetch)
-            return await super().select(message, choices)
+            return await super().select(message, choices, hotkeys=hotkeys)
 
     async def _run() -> None:
         prompter = ServerCheckPrompter()
@@ -208,7 +222,7 @@ def test_interactive_displays_and_probes_email_and_models(tmp_path: Path) -> Non
 
     rendered = console.export_text()
     assert "ca***@gmail.com" in rendered
-    assert "Models: auto" in rendered
+    assert "Models:" in rendered and "auto" in rendered
 
     reloaded = AccountPool.load(default_account=0, config_path=pool_path)
     u0 = reloaded.get_entry("u0")
@@ -296,3 +310,47 @@ def test_interactive_requests_monitor_displays_cancels_and_clears(tmp_path: Path
     assert r_stall._cancelled is True
     assert r_run._cancelled is False
     assert tracker.summary()["done"] == 0
+
+
+def test_interactive_top_server_toggle_and_navigation_keybinds(tmp_path: Path) -> None:
+    import questionary
+    from prompt_toolkit.keys import Keys
+
+    from geminiweb2api.interactive import _bind_navigation_keys
+
+    pool_path = tmp_path / "pool.json"
+    pool = AccountPool.load(default_account=0, config_path=pool_path)
+    prompter = ScriptedPrompter([("select", "quit")])
+    session = InteractiveSession(
+        pool=pool,
+        auto_start=False,
+        prompter=prompter,
+        console=Console(quiet=True),
+    )
+    assert asyncio.run(session.run()) == 0
+
+    _msg, main_choices, main_hotkeys = prompter.recorded_selects[0]
+    assert main_choices[0][1] == "server"
+    assert "[s]" in main_choices[0][0]
+    assert main_hotkeys is not None and main_hotkeys.get("s") == "server"
+    assert main_hotkeys.get("q") == "quit"
+
+    # Verify questionary keybindings attach Esc/Backspace/Left + hotkeys on select, but not Backspace on text
+    q_sel = _bind_navigation_keys(
+        questionary.select("Menu:", choices=["a", "b"], use_shortcuts=False),
+        allow_back_keys=True,
+        hotkeys={"s": "server"},
+    )
+    sel_keys = {b.keys[0] for b in q_sel.application.key_bindings.bindings}
+    assert Keys.Escape in sel_keys
+    assert Keys.Backspace in sel_keys or Keys.ControlH in sel_keys
+    assert Keys.Left in sel_keys
+    assert "s" in sel_keys
+
+    q_txt = _bind_navigation_keys(
+        questionary.text("Prompt:"),
+        allow_back_keys=False,
+    )
+    txt_keys = {b.keys[0] for b in q_txt.application.key_bindings.bindings}
+    assert Keys.Escape in txt_keys
+    assert Keys.Left not in txt_keys

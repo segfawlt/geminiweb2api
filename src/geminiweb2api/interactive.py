@@ -27,7 +27,13 @@ from geminiweb2api.tracker import RequestTracker
 class Prompter(Protocol):
     """Prompt interface allowing deterministic test injection."""
 
-    async def select(self, message: str, choices: list[tuple[str, str]]) -> str | None: ...
+    async def select(
+        self,
+        message: str,
+        choices: list[tuple[str, str]],
+        *,
+        hotkeys: dict[str, str] | None = None,
+    ) -> str | None: ...
 
     async def checkbox(
         self, message: str, choices: list[tuple[str, str, bool]]
@@ -38,11 +44,21 @@ class Prompter(Protocol):
     async def wait_back(self, message: str = "") -> None: ...
 
 
-def _bind_escape_cancel(question: questionary.Question) -> questionary.Question:
-    """Allow Esc to cancel any questionary prompt without saving."""
+def _bind_navigation_keys(
+    question: questionary.Question,
+    *,
+    allow_back_keys: bool = True,
+    hotkeys: dict[str, str] | None = None,
+) -> questionary.Question:
+    """Bind Esc/Backspace/Left back navigation and single-key hotkeys on questionary prompts."""
     try:
         kb = question.application.key_bindings
-        kb.add("escape")(lambda event: event.app.exit(result=None))
+        kb.add("escape", eager=True)(lambda event: event.app.exit(result=None))
+        if allow_back_keys:
+            kb.add("backspace")(lambda event: event.app.exit(result=None))
+            kb.add("left")(lambda event: event.app.exit(result=None))
+        for key, value in (hotkeys or {}).items():
+            kb.add(key, eager=True)(lambda event, val=value: event.app.exit(result=val))
     except Exception:
         pass
     return question
@@ -51,10 +67,23 @@ def _bind_escape_cancel(question: questionary.Question) -> questionary.Question:
 class QuestionaryPrompter:
     """Arrow-key terminal prompter backed by questionary."""
 
-    async def select(self, message: str, choices: list[tuple[str, str]]) -> str | None:
+    async def select(
+        self,
+        message: str,
+        choices: list[tuple[str, str]],
+        *,
+        hotkeys: dict[str, str] | None = None,
+    ) -> str | None:
         q_choices = [questionary.Choice(title=label, value=val) for label, val in choices]
-        q = _bind_escape_cancel(
-            questionary.select(message, choices=q_choices, use_shortcuts=False)
+        q = _bind_navigation_keys(
+            questionary.select(
+                message,
+                choices=q_choices,
+                use_shortcuts=False,
+                instruction="",
+            ),
+            allow_back_keys=True,
+            hotkeys=hotkeys,
         )
         return await q.ask_async()
 
@@ -65,11 +94,17 @@ class QuestionaryPrompter:
             questionary.Choice(title=label, value=val, checked=checked)
             for label, val, checked in choices
         ]
-        q = _bind_escape_cancel(questionary.checkbox(message, choices=q_choices))
+        q = _bind_navigation_keys(
+            questionary.checkbox(message, choices=q_choices),
+            allow_back_keys=True,
+        )
         return await q.ask_async()
 
     async def text(self, message: str, default: str = "") -> str | None:
-        q = _bind_escape_cancel(questionary.text(message, default=default))
+        q = _bind_navigation_keys(
+            questionary.text(message, default=default),
+            allow_back_keys=False,
+        )
         return await q.ask_async()
 
     async def wait_back(self, message: str = "") -> None:
@@ -90,7 +125,7 @@ class QuestionaryPrompter:
                 tty.setcbreak(fd)
                 while True:
                     ch = sys.stdin.read(1)
-                    if ch in ("\x1b", "\x7f", "\x08", "\x03"):
+                    if ch in ("\x1b", "\x7f", "\x08", "\x03", "q", "Q"):
                         break
             finally:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -225,37 +260,47 @@ class InteractiveSession:
         parts.append(f"{s['done']} done")
         return " · ".join(parts)
 
-    def _render_screen_header(self, subtitle: str = "") -> None:
+    def _render_screen_header(self, subtitle: str = "", hint: str = "") -> None:
         self.console.clear()
         active = self.pool.active_entry()
         enabled = self.pool.enabled_entries()
         pool_list = ", ".join(
             f"*{e.id}" if e.id == active.id else e.id for e in enabled
         ) or "none"
-        state = "[green]RUNNING[/green]" if self._server_running() else "[red]STOPPED[/red]"
+        state = "● [green]RUNNING[/green]" if self._server_running() else "○ [red]STOPPED[/red]"
         hist_mode = "temporary" if (self.pool.temporary_chat and self.pool.temporary_tasks) else "saved"
         active_detail = f"/u/{active.account} · {active.email}" if active.email else f"/u/{active.account}"
         active_models = self._model_summaries.get(active.id) or ", ".join(active.models)
-        line2 = f"Active: [cyan]{active.id}[/cyan] ({active_detail})"
+
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(style="bold dim", no_wrap=True)
+        grid.add_column()
+        grid.add_row("Server:", f"[bold]http://{self.host}:{self.port}/v1[/bold]  {state}")
+        grid.add_row("Account:", f"[cyan]{active.id}[/cyan] ({active_detail})")
         if active_models:
-            line2 += f"   Models: [dim]{active_models}[/dim]"
-        body = (
-            f"Server: [bold]http://{self.host}:{self.port}/v1[/bold]  [{state}]   "
-            f"Requests: {self._format_req_summary(markup=True)}\n"
-            f"{line2}\n"
-            f"Pool: {len(enabled)}/{len(self.pool.entries)} ({pool_list})   "
-            f"Strategy: [yellow]{self.pool.strategy}[/yellow]   "
-            f"History: [cyan]{hist_mode}[/cyan]"
+            grid.add_row("Models:", f"[dim]{active_models}[/dim]")
+        grid.add_row(
+            "Pool:",
+            f"{len(enabled)}/{len(self.pool.entries)} ({pool_list}) · "
+            f"[yellow]{self.pool.strategy}[/yellow] · [cyan]{hist_mode}[/cyan]",
         )
+        grid.add_row("Requests:", self._format_req_summary(markup=True))
+
+        self.console.print(
+            Panel(grid, title="geminiweb2api", border_style="cyan", padding=(1, 2))
+        )
+
         lock = detect_running_browser_profile(
             cookies_db=active.cookies_db,
             browser_profile=active.browser_profile,
         )
         if lock is not None:
-            body += f"\n[bold yellow]WARN: {format_browser_running_warning(lock)}[/bold yellow]"
+            self.console.print(f"[bold yellow]WARN: {format_browser_running_warning(lock)}[/bold yellow]")
         if subtitle:
-            body += f"\n[bold]{subtitle}[/bold]"
-        self.console.print(Panel(body, title="geminiweb2api", border_style="cyan"))
+            self.console.print(f"[bold]{subtitle}[/bold]")
+        if hint:
+            self.console.print(f"[dim]{hint}[/dim]")
+        self.console.print()
         if self._notice:
             self.console.print(f"[green]{self._notice}[/green]\n")
             self._notice = ""
@@ -273,7 +318,10 @@ class InteractiveSession:
         return f"{act} [{pool_state}] {entry.id} ({acct_part}) — {source}{suffix}"
 
     async def _watch_logs(self) -> None:
-        self._render_screen_header("Live Server Logs (press Esc or Backspace to return)")
+        self._render_screen_header(
+            "Live Server Logs",
+            hint="Esc / Backspace / q return",
+        )
         if self.log_buffer:
             for line in self.log_buffer:
                 self.console.print(line, markup=False)
@@ -302,9 +350,12 @@ class InteractiveSession:
                 back_task.cancel()
 
     async def _switch_account_menu(self) -> None:
-        self._render_screen_header("Switch Active Account")
+        self._render_screen_header(
+            "Switch Active Account",
+            hint="↑/↓ move · Enter select · Backspace/Esc back",
+        )
         choices = [(self._format_entry_label(e.id), e.id) for e in self.pool.entries]
-        choices.append(("<- Back to main menu", "__back__"))
+        choices.append(("[←] Back", "__back__"))
 
         selected = await self.prompter.select("Choose active account:", choices)
         if not selected or selected == "__back__":
@@ -383,16 +434,20 @@ class InteractiveSession:
 
     async def _manage_pool_menu(self) -> None:
         while True:
-            self._render_screen_header("Manage Account Pool")
+            self._render_screen_header(
+                "Manage Account Pool",
+                hint="↑/↓ move · Enter select · Backspace/Esc back",
+            )
             choice = await self.prompter.select(
                 "Account pool action:",
                 [
-                    ("Add account to pool", "add"),
-                    ("Toggle accounts in pool", "toggle"),
-                    ("Remove account from pool", "remove"),
-                    ("Probe /u/0..4 signed-in accounts", "probe"),
-                    ("<- Back to main menu", "back"),
+                    ("[a] Add account", "add"),
+                    ("[t] Toggle enabled", "toggle"),
+                    ("[d] Remove account", "remove"),
+                    ("[p] Probe /u/0..4", "probe"),
+                    ("[←] Back", "back"),
                 ],
+                hotkeys={"a": "add", "t": "toggle", "d": "remove", "p": "probe"},
             )
             if choice in (None, "back"):
                 return
@@ -448,7 +503,7 @@ class InteractiveSession:
 
             elif choice == "remove":
                 rm_choices = [(self._format_entry_label(e.id), e.id) for e in self.pool.entries]
-                rm_choices.append(("<- Back", "__back__"))
+                rm_choices.append(("[←] Back", "__back__"))
                 target_id = await self.prompter.select("Select account to remove:", rm_choices)
                 if not target_id or target_id == "__back__":
                     continue
@@ -465,14 +520,18 @@ class InteractiveSession:
                 await self._probe_accounts()
 
     async def _configure_history_menu(self) -> None:
-        self._render_screen_header("Chat History Mode")
+        self._render_screen_header(
+            "Chat History Mode",
+            hint="↑/↓ move · Enter select · Backspace/Esc back",
+        )
         selected = await self.prompter.select(
-            "Choose whether new Gemini Web sessions are temporary or saved:",
+            "New Gemini Web sessions:",
             [
-                ("All temporary (auto-delete, clean sidebar)", "all_temp"),
-                ("All saved (keep in Gemini sidebar)", "save_all"),
-                ("<- Back to main menu", "__back__"),
+                ("[t] All temporary (auto-delete, clean sidebar)", "all_temp"),
+                ("[s] All saved (keep in Gemini sidebar)", "save_all"),
+                ("[←] Back", "__back__"),
             ],
+            hotkeys={"t": "all_temp", "s": "save_all"},
         )
         if not selected or selected == "__back__":
             return
@@ -493,7 +552,10 @@ class InteractiveSession:
             "cancelled": "[dim]cancelled[/dim]",
         }
         while True:
-            self._render_screen_header("Live Requests & Connections")
+            self._render_screen_header(
+                "Live Requests & Connections",
+                hint="↑/↓ move · Enter select · Backspace/Esc back",
+            )
             items = self.tracker.list_requests()
             summary = self.tracker.summary()
 
@@ -526,22 +588,27 @@ class InteractiveSession:
                         detail,
                     )
                 self.console.print(table)
+                self.console.print()
             else:
                 self.console.print("[dim](no requests recorded yet)[/dim]\n")
 
-            choices: list[tuple[str, str]] = [("Refresh", "refresh")]
+            choices: list[tuple[str, str]] = [("[r] Refresh", "refresh")]
+            hotkeys: dict[str, str] = {"r": "refresh", "l": "logs"}
             active_items = [r for r in items if self.tracker.is_active(r.id)]
             if active_items:
-                choices.append(("Cancel an active request", "cancel"))
+                choices.append(("[c] Cancel an active request", "cancel"))
+                hotkeys["c"] = "cancel"
             if summary["stalled"]:
-                choices.append((f"Cancel all stalled ({summary['stalled']})", "cancel_stalled"))
+                choices.append((f"[k] Cancel all stalled ({summary['stalled']})", "cancel_stalled"))
+                hotkeys["k"] = "cancel_stalled"
             finished_count = len(items) - len(active_items)
             if finished_count:
-                choices.append(("Clear finished history", "clear"))
-            choices.append(("Watch live server logs", "logs"))
-            choices.append(("<- Back to main menu", "back"))
+                choices.append(("[x] Clear finished history", "clear"))
+                hotkeys["x"] = "clear"
+            choices.append(("[l] Live server logs", "logs"))
+            choices.append(("[←] Back", "back"))
 
-            action = await self.prompter.select("Request monitor:", choices)
+            action = await self.prompter.select("Request monitor:", choices, hotkeys=hotkeys)
             if action in (None, "back"):
                 return
             if action == "refresh":
@@ -557,7 +624,7 @@ class InteractiveSession:
                     )
                     for r in active_items
                 ]
-                cancel_choices.append(("<- Back", "__back__"))
+                cancel_choices.append(("[←] Back", "__back__"))
                 target = await self.prompter.select("Select request to cancel:", cancel_choices)
                 if target and target != "__back__":
                     if self.tracker.cancel(target):
@@ -583,16 +650,17 @@ class InteractiveSession:
 
         try:
             while True:
-                self._render_screen_header()
+                self._render_screen_header(
+                    hint="↑/↓ move · Enter select · s start/stop · q quit"
+                )
                 server_action_label = (
-                    "Stop server" if self._server_running() else "Start server"
+                    "[s] Stop server" if self._server_running() else "[s] Start server"
                 )
                 hist_state = (
                     "temporary"
                     if (self.pool.temporary_chat and self.pool.temporary_tasks)
                     else "saved"
                 )
-                hist_label = f"Chat history (current: {hist_state})"
                 s = self.tracker.summary()
                 req_badge = (
                     f"{s['active']} active, {s['stalled']} stalled"
@@ -602,15 +670,25 @@ class InteractiveSession:
                 choice = await self.prompter.select(
                     "Main menu:",
                     [
-                        (f"Requests & connections ({req_badge})", "requests"),
-                        ("Watch live server logs", "logs"),
-                        ("Switch active account", "switch"),
-                        ("Manage account pool", "pool"),
-                        (f"Toggle routing strategy (current: {self.pool.strategy})", "strategy"),
-                        (hist_label, "history"),
                         (server_action_label, "server"),
-                        ("Quit", "quit"),
+                        (f"[r] Requests ({req_badge})", "requests"),
+                        ("[l] Live server logs", "logs"),
+                        ("[a] Switch account", "switch"),
+                        ("[p] Account pool", "pool"),
+                        (f"[m] Routing ({self.pool.strategy})", "strategy"),
+                        (f"[h] History ({hist_state})", "history"),
+                        ("[q] Quit", "quit"),
                     ],
+                    hotkeys={
+                        "s": "server",
+                        "r": "requests",
+                        "l": "logs",
+                        "a": "switch",
+                        "p": "pool",
+                        "m": "strategy",
+                        "h": "history",
+                        "q": "quit",
+                    },
                 )
                 if choice in (None, "quit"):
                     break
