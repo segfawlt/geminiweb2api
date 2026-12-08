@@ -4,26 +4,38 @@ This document contains step-by-step instructions for coding agents and manual se
 
 ---
 
-## Step 1 — Non-Interactive Installer (`install.sh`)
+## Step 1 — Non-Interactive Installers (`install.sh` / `install.ps1`)
 
 Run inside a local clone:
 
 ```bash
+# Linux / macOS
 ./install.sh
+```
+
+```powershell
+# Windows (PowerShell)
+.\install.ps1
 ```
 
 Or run standalone without cloning first:
 
 ```bash
+# Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.sh | bash
 ```
 
-What `install.sh` does:
-- Installs `geminiweb2api` globally via `uv tool install --force` so `geminiweb2api` runs on `PATH` from any working directory.
-- Supports `--editable` (for local development), `--quiet` (suppresses stdout summary), and `GEMINIWEB2API_SOURCE` (override source repo/path).
-- Creates `~/.config/geminiweb2api` with `chmod 700`.
-- Prints the Step 2 agent continuation prompt and usage quick reference.
-- Does **not** scrape browser cookies and does **not** install any background daemon.
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.ps1 | iex
+```
+
+What the installers do:
+- Install `geminiweb2api` globally via `uv tool install --force` so `geminiweb2api` runs on `PATH` from any working directory.
+- Support editable installs (`--editable` / `-Editable`), quiet output (`--quiet` / `-Quiet`), and source overrides (`GEMINIWEB2API_SOURCE` / `$env:GEMINIWEB2API_SOURCE`).
+- Create the config directory: `~/.config/geminiweb2api` (`chmod 700`) on Linux/macOS, or `%USERPROFILE%\.config\geminiweb2api` on Windows.
+- Print the Step 2 agent continuation prompt and usage quick reference.
+- Do **not** scrape browser cookies and do **not** install any background daemon.
 
 *(For repo-only local development without global install, run `uv sync --extra dev`.)*
 
@@ -118,14 +130,14 @@ for db in candidates:
         break
 ```
 
-*(For Firefox profiles, search `~/.mozilla/firefox` on Linux, `~/Library/Application Support/Firefox/Profiles` on macOS, or `%APPDATA%\Mozilla\Firefox\Profiles` on Windows.)*
+*(For Firefox or Zen profiles, search `~/.mozilla/firefox` or `~/.config/zen` on Linux, `~/Library/Application Support/Firefox/Profiles` on macOS, or `%APPDATA%\Mozilla\Firefox\Profiles` / `%APPDATA%\zen\Profiles` on Windows.)*
 
 ### Method C — Manual Extension Fallback (Windows Chrome 127+ / Sandboxed Browsers)
 
 If Windows Chrome App-Bound Encryption or a Snap/Flatpak sandbox blocks direct decryption:
 
 1. Sign into `https://gemini.google.com` in your dedicated browser profile, then export `.google.com` cookies via **"Get cookies.txt LOCALLY"** (Netscape format) or Cookie-Editor (JSON).
-2. Save the export to `~/.config/geminiweb2api/cookies.json` with `chmod 600` (or point `GEMINI_COOKIES_FILE` to it), then close the browser.
+2. Save the export to `~/.config/geminiweb2api/cookies.json` with `chmod 600` (`%USERPROFILE%\.config\geminiweb2api\cookies.json` on Windows), or point `GEMINI_COOKIES_FILE` to it, then close the browser.
 
 ---
 

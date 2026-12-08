@@ -7,11 +7,13 @@ name = "geminiweb2api"
 version = "0.1.0"
 description = "Standalone OpenAI-compatible HTTP API, MCP server, and CLI for Gemini Web (multi-account, Chat & Tasks, incremental streaming)"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-only" }
 requires-python = ">=3.12"
 keywords = ["gemini", "openai-compatible", "mcp", "proxy", "cli", "streaming"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

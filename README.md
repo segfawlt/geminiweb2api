@@ -5,9 +5,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-v0.1.0-111827" alt="Version v0.1.0" />
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python 3.12+" />
+  <img src="https://img.shields.io/badge/OS-Linux%20%7C%20Windows-0F766E" alt="OS Linux | Windows" />
   <img src="https://img.shields.io/badge/MCP-stdio-10B981" alt="MCP stdio" />
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991" alt="OpenAI-compatible API" />
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License MIT" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL%20v3-blue" alt="License GPL v3" /></a>
 </p>
 
 <p align="center">
@@ -23,33 +24,49 @@
 
 ## Quick Start
 
+**Supported OS:** Linux and Windows · **Requires:** Python 3.12+ and [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
+
 ### Install with a coding agent
 
 Paste this prompt into any coding agent from any working directory:
 
 ```text
 Install and verify geminiweb2api from https://github.com/segfawlt/geminiweb2api:
-1. Run: curl -fsSL https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.sh | bash
-2. Follow docs/AGENT_SETUP.md to export my .google.com cookies (for example via `uvx --with browser-cookie3`, excluding __Host-*) to ~/.config/geminiweb2api/cookies.json (chmod 600) and run `geminiweb2api doctor` and `geminiweb2api verify`.
+1. Run the installer matching my OS:
+   - Linux: curl -fsSL https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.sh | bash
+   - Windows (PowerShell): irm https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.ps1 | iex
+2. Follow docs/AGENT_SETUP.md to export my .google.com cookies (excluding __Host-*) to ~/.config/geminiweb2api/cookies.json (or %USERPROFILE%\.config\geminiweb2api\cookies.json on Windows; chmod 600 on Linux) and run `geminiweb2api doctor` and `geminiweb2api verify`.
 3. Optionally ask if I want to wire http://127.0.0.1:8787/v1 into a harness or register the MCP server (`npx -y add-mcp "geminiweb2api mcp" --name gemini-web -g`), following docs/INTEGRATIONS.md if yes.
 ```
 
 ### Install manually
 
-Requires [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.12+.
+**1. Install CLI, MCP server, and HTTP API globally** (no daemon, no cookie scraping):
+
+Linux:
 
 ```bash
-# 1. Install CLI, MCP server, and HTTP API globally (no daemon, no cookie scraping)
 curl -fsSL https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.sh | bash
+```
 
-# 2. Export .google.com cookies (excluding __Host-*) to ~/.config/geminiweb2api/cookies.json (chmod 600)
-#    Recommended: `uvx --with browser-cookie3` (see docs/AGENT_SETUP.md for browsers & fallbacks)
+Windows (PowerShell):
 
-# 3. Verify accounts, models, and live streaming
+```powershell
+irm https://raw.githubusercontent.com/segfawlt/geminiweb2api/main/install.ps1 | iex
+```
+
+**2. Export `.google.com` cookies** (excluding `__Host-*`) to `~/.config/geminiweb2api/cookies.json` (`%USERPROFILE%\.config\geminiweb2api\cookies.json` on Windows; see [Agent & Detailed Setup](./docs/AGENT_SETUP.md) for browser recipes and Windows Chrome fallbacks).
+
+**3. Verify accounts, models, and live streaming:**
+
+```bash
 geminiweb2api doctor
 geminiweb2api verify --account 4 --model carbon --mode tasks
+```
 
-# 4. Launch the interactive menu
+**4. Launch the interactive menu:**
+
+```bash
 geminiweb2api
 ```
 
@@ -118,4 +135,4 @@ geminiweb2api sessions
 
 ## License
 
-[MIT](./LICENSE)
+[GNU GPL v3.0](./LICENSE)
