@@ -263,12 +263,7 @@ class InteractiveSession:
     def _render_screen_header(self, subtitle: str = "", hint: str = "") -> None:
         self.console.clear()
         active = self.pool.active_entry()
-        enabled = self.pool.enabled_entries()
-        pool_list = ", ".join(
-            f"*{e.id}" if e.id == active.id else e.id for e in enabled
-        ) or "none"
         state = "● [green]RUNNING[/green]" if self._server_running() else "○ [red]STOPPED[/red]"
-        hist_mode = "temporary" if (self.pool.temporary_chat and self.pool.temporary_tasks) else "saved"
         active_detail = f"/u/{active.account} · {active.email}" if active.email else f"/u/{active.account}"
         active_models = self._model_summaries.get(active.id) or ", ".join(active.models)
 
@@ -276,14 +271,9 @@ class InteractiveSession:
         grid.add_column(style="bold dim", no_wrap=True)
         grid.add_column()
         grid.add_row("Server:", f"[bold]http://{self.host}:{self.port}/v1[/bold]  {state}")
-        grid.add_row("Account:", f"[cyan]{active.id}[/cyan] ({active_detail})")
+        grid.add_row("Active:", f"[cyan]{active.id}[/cyan] ({active_detail})")
         if active_models:
             grid.add_row("Models:", f"[dim]{active_models}[/dim]")
-        grid.add_row(
-            "Pool:",
-            f"{len(enabled)}/{len(self.pool.entries)} ({pool_list}) · "
-            f"[yellow]{self.pool.strategy}[/yellow] · [cyan]{hist_mode}[/cyan]",
-        )
         grid.add_row("Requests:", self._format_req_summary(markup=True))
 
         self.console.print(
@@ -349,25 +339,6 @@ class InteractiveSession:
             if not back_task.done():
                 back_task.cancel()
 
-    async def _switch_account_menu(self) -> None:
-        self._render_screen_header(
-            "Switch Active Account",
-            hint="↑/↓ move · Enter select · Backspace/Esc back",
-        )
-        choices = [(self._format_entry_label(e.id), e.id) for e in self.pool.entries]
-        choices.append(("[←] Back", "__back__"))
-
-        selected = await self.prompter.select("Choose active account:", choices)
-        if not selected or selected == "__back__":
-            return
-
-        chosen = self.pool.set_active(selected)
-        if self.auto_probe and (not chosen.email or not chosen.models):
-            await self._refresh_entry_metadata(chosen, save=False)
-        self.pool.save()
-        self._emit_log(f"Switched active account -> {chosen.id} (/u/{chosen.account})")
-        self._notice = f"Switched active account to {chosen.id} (/u/{chosen.account})."
-
     async def _probe_accounts(self) -> None:
         self._render_screen_header("Probing /u/0..4 Signed-In Accounts")
         active = self.pool.active_entry()
@@ -432,22 +403,110 @@ class InteractiveSession:
             self._notice = f"Added {added} discovered account(s) to pool."
         await self.prompter.wait_back("\nPress Esc or Backspace to return...")
 
-    async def _manage_pool_menu(self) -> None:
+    async def _account_actions_menu(self, entry_id: str) -> None:
+        entry = self.pool.get_entry(entry_id)
+        if entry is None:
+            return
+        acct_part = f"/u/{entry.account} · {entry.email}" if entry.email else f"/u/{entry.account}"
+        self._render_screen_header(
+            f"Account: {entry.id} ({acct_part})",
+            hint="↑/↓ move · Enter select · Backspace/Esc back",
+        )
+
+        choices: list[tuple[str, str]] = []
+        hotkeys: dict[str, str] = {"r": "refresh"}
+        if entry.id != self.pool.active_id:
+            choices.append(("[s] Set as active", "activate"))
+            hotkeys["s"] = "activate"
+        toggle_label = "[t] Disable in pool" if entry.enabled else "[t] Enable in pool"
+        choices.append((toggle_label, "toggle"))
+        hotkeys["t"] = "toggle"
+        choices.append(("[r] Refresh email & models", "refresh"))
+        if len(self.pool.entries) > 1:
+            choices.append(("[d] Remove account", "remove"))
+            hotkeys["d"] = "remove"
+        choices.append(("[←] Back", "back"))
+
+        action = await self.prompter.select("Account action:", choices, hotkeys=hotkeys)
+        if action in (None, "back"):
+            return
+
+        if action == "activate":
+            chosen = self.pool.set_active(entry.id)
+            if self.auto_probe and (not chosen.email or not chosen.models):
+                await self._refresh_entry_metadata(chosen, save=False)
+            self.pool.save()
+            self._emit_log(f"Switched active account -> {chosen.id} (/u/{chosen.account})")
+            self._notice = f"Active account: {chosen.id} (/u/{chosen.account})."
+        elif action == "toggle":
+            updated = self.pool.toggle_entry(entry.id)
+            self.pool.save()
+            state_word = "enabled" if updated.enabled else "disabled"
+            self._emit_log(f"Pool entry {updated.id} -> {state_word}")
+            self._notice = f"{updated.id} {state_word} in pool."
+        elif action == "refresh":
+            ok = await self._refresh_entry_metadata(entry, save=True)
+            if ok:
+                self._notice = f"Refreshed {entry.id}: {entry.email or '-'} [{', '.join(entry.models)}]."
+            else:
+                self._notice = f"Refreshed {entry.id} (no changes or unreachable)."
+        elif action == "remove":
+            try:
+                self.pool.remove_entry(entry.id)
+            except (ValueError, KeyError) as exc:
+                self._notice = f"Cannot remove: {exc}"
+                return
+            self.pool.save()
+            self._emit_log(f"Removed pool entry {entry.id}")
+            self._notice = f"Removed {entry.id} from pool."
+
+    async def _accounts_menu(self) -> None:
         while True:
             self._render_screen_header(
-                "Manage Account Pool",
+                "Accounts",
                 hint="↑/↓ move · Enter select · Backspace/Esc back",
             )
-            choice = await self.prompter.select(
-                "Account pool action:",
+            table = Table(show_header=True, header_style="bold", expand=False)
+            table.add_column("ID", style="cyan", no_wrap=True)
+            table.add_column("State", no_wrap=True)
+            table.add_column("Slot", no_wrap=True)
+            table.add_column("Email", no_wrap=True)
+            table.add_column("Models")
+            for entry in self.pool.entries:
+                is_active = entry.id == self.pool.active_id
+                if is_active and entry.enabled:
+                    st = "[cyan]* active[/cyan]"
+                elif is_active:
+                    st = "[yellow]* active (off)[/yellow]"
+                elif entry.enabled:
+                    st = "[green]on[/green]"
+                else:
+                    st = "[dim]off[/dim]"
+                models_str = self._model_summaries.get(entry.id) or ", ".join(entry.models) or "-"
+                table.add_row(
+                    entry.id,
+                    st,
+                    f"/u/{entry.account}",
+                    entry.email or "-",
+                    models_str,
+                )
+            self.console.print(table)
+            self.console.print()
+
+            choices: list[tuple[str, str]] = [
+                (self._format_entry_label(e.id), f"acct:{e.id}") for e in self.pool.entries
+            ]
+            choices.extend(
                 [
                     ("[a] Add account", "add"),
-                    ("[t] Toggle enabled", "toggle"),
-                    ("[d] Remove account", "remove"),
                     ("[p] Probe /u/0..4", "probe"),
                     ("[←] Back", "back"),
-                ],
-                hotkeys={"a": "add", "t": "toggle", "d": "remove", "p": "probe"},
+                ]
+            )
+            choice = await self.prompter.select(
+                "Select an account or action:",
+                choices,
+                hotkeys={"a": "add", "p": "probe"},
             )
             if choice in (None, "back"):
                 return
@@ -478,46 +537,12 @@ class InteractiveSession:
                 if self.auto_probe:
                     await self._refresh_entry_metadata(entry, save=False)
                 self.pool.save()
-                self._emit_log(f"Added pool entry {entry.id} (/u/{entry.account})")
-                self._notice = f"Added {entry.id} (/u/{entry.account}) to pool."
-
-            elif choice == "toggle":
-                box_choices = [
-                    (self._format_entry_label(e.id), e.id, e.enabled) for e in self.pool.entries
-                ]
-                selected = await self.prompter.checkbox(
-                    "Select accounts enabled in pool (Space = toggle, Enter = save, Esc = cancel):",
-                    box_choices,
-                )
-                if selected is None:
-                    self._notice = "Cancelled pool toggle without saving."
-                    continue
-                selected_set = set(selected)
-                for entry in self.pool.entries:
-                    entry.enabled = entry.id in selected_set
-                self.pool.save()
-                self._emit_log(f"Updated pool enabled count: {len(self.pool.enabled_entries())}")
-                self._notice = (
-                    f"Pool updated: {len(self.pool.enabled_entries())}/{len(self.pool.entries)} enabled."
-                )
-
-            elif choice == "remove":
-                rm_choices = [(self._format_entry_label(e.id), e.id) for e in self.pool.entries]
-                rm_choices.append(("[←] Back", "__back__"))
-                target_id = await self.prompter.select("Select account to remove:", rm_choices)
-                if not target_id or target_id == "__back__":
-                    continue
-                try:
-                    self.pool.remove_entry(target_id)
-                except (ValueError, KeyError) as exc:
-                    self._notice = f"Cannot remove: {exc}"
-                    continue
-                self.pool.save()
-                self._emit_log(f"Removed pool entry {target_id}")
-                self._notice = f"Removed {target_id} from pool."
-
+                self._emit_log(f"Added account {entry.id} (/u/{entry.account})")
+                self._notice = f"Added {entry.id} (/u/{entry.account})."
             elif choice == "probe":
                 await self._probe_accounts()
+            elif choice.startswith("acct:"):
+                await self._account_actions_menu(choice.removeprefix("acct:"))
 
     async def _configure_history_menu(self) -> None:
         self._render_screen_header(
@@ -667,14 +692,15 @@ class InteractiveSession:
                     if (s["active"] or s["stalled"])
                     else (f"{s['done']} done" if s["done"] else "idle")
                 )
+                active = self.pool.active_entry()
+                enabled = self.pool.enabled_entries()
                 choice = await self.prompter.select(
                     "Main menu:",
                     [
                         (server_action_label, "server"),
                         (f"[r] Requests ({req_badge})", "requests"),
                         ("[l] Live server logs", "logs"),
-                        ("[a] Switch account", "switch"),
-                        ("[p] Account pool", "pool"),
+                        (f"[a] Accounts ({len(enabled)}/{len(self.pool.entries)} · {active.id})", "accounts"),
                         (f"[m] Routing ({self.pool.strategy})", "strategy"),
                         (f"[h] History ({hist_state})", "history"),
                         ("[q] Quit", "quit"),
@@ -683,8 +709,7 @@ class InteractiveSession:
                         "s": "server",
                         "r": "requests",
                         "l": "logs",
-                        "a": "switch",
-                        "p": "pool",
+                        "a": "accounts",
                         "m": "strategy",
                         "h": "history",
                         "q": "quit",
@@ -696,10 +721,8 @@ class InteractiveSession:
                     await self._requests_menu()
                 elif choice == "logs":
                     await self._watch_logs()
-                elif choice == "switch":
-                    await self._switch_account_menu()
-                elif choice == "pool":
-                    await self._manage_pool_menu()
+                elif choice == "accounts":
+                    await self._accounts_menu()
                 elif choice == "strategy":
                     next_strategy = "round_robin" if self.pool.strategy == "single" else "single"
                     self.pool.set_strategy(next_strategy)

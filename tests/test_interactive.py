@@ -70,16 +70,16 @@ def test_interactive_arrow_menu_clears_and_updates_pool(tmp_path: Path) -> None:
     prompter = ScriptedPrompter(
         [
             ("select", "strategy"),  # toggle strategy -> round_robin
-            ("select", "pool"),  # enter pool submenu
+            ("select", "accounts"),  # enter unified Accounts screen
             ("select", "add"),  # add account
             ("text", "2"),  # /u/2
             ("text", "work"),  # label
             ("text", ""),  # default cookies
-            ("select", "toggle"),  # checkbox toggle
-            ("checkbox", None),  # cancel without saving (Esc)
+            ("select", "acct:work-u2"),  # open actions for work-u2
+            ("select", "activate"),  # set work-u2 as active
+            ("select", "acct:work-u2"),  # reopen actions for work-u2
+            ("select", "toggle"),  # disable work-u2 in pool
             ("select", "back"),  # back to main menu
-            ("select", "switch"),  # enter switch menu
-            ("select", "work-u2"),  # activate work-u2
             ("select", "quit"),  # quit
         ]
     )
@@ -98,6 +98,8 @@ def test_interactive_arrow_menu_clears_and_updates_pool(tmp_path: Path) -> None:
     assert reloaded.strategy == "round_robin"
     assert reloaded.active_id == "work-u2"
     assert [e.id for e in reloaded.entries] == ["u4", "work-u2"]
+    work = reloaded.get_entry("work-u2")
+    assert work is not None and work.enabled is False
 
 
 def test_interactive_autostart_serves_and_exits_cleanly(tmp_path: Path) -> None:
@@ -179,7 +181,7 @@ def test_interactive_displays_and_probes_email_and_models(tmp_path: Path) -> Non
     console = Console(record=True, width=120)
     prompter = ScriptedPrompter(
         [
-            ("select", "pool"),
+            ("select", "accounts"),
             ("select", "probe"),
             ("wait_back", None),
             ("select", "back"),
@@ -330,9 +332,18 @@ def test_interactive_top_server_toggle_and_navigation_keybinds(tmp_path: Path) -
     assert asyncio.run(session.run()) == 0
 
     _msg, main_choices, main_hotkeys = prompter.recorded_selects[0]
-    assert main_choices[0][1] == "server"
+    assert [c[1] for c in main_choices] == [
+        "server",
+        "requests",
+        "logs",
+        "accounts",
+        "strategy",
+        "history",
+        "quit",
+    ]
     assert "[s]" in main_choices[0][0]
     assert main_hotkeys is not None and main_hotkeys.get("s") == "server"
+    assert main_hotkeys.get("a") == "accounts"
     assert main_hotkeys.get("q") == "quit"
 
     # Verify questionary keybindings attach Esc/Backspace/Left + hotkeys on select, but not Backspace on text
