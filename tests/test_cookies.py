@@ -13,6 +13,7 @@ from geminiweb2api.cookies import (
     inspect_cookie_source,
     load_google_cookies,
     resolve_cookie_source,
+    save_google_cookies_json,
 )
 
 
@@ -139,3 +140,56 @@ def test_detect_running_browser_profile_chromium_parent_lookup(
     from_default = detect_running_browser_profile(browser_profile=default_prof)
     assert from_root is not None and from_root.browser == "chromium" and from_root.pid == live_pid
     assert from_default is not None and from_default.profile_dir == str(user_data)
+
+
+def test_save_google_cookies_json_merges_rotated_cookies_and_guards(tmp_path: Path) -> None:
+    from curl_cffi import requests as creq
+
+    cookie_file = tmp_path / "cookies.json"
+    cookie_file.write_text(
+        json.dumps(
+            [
+                {"name": "__Secure-1PSID", "value": "psid-1", "domain": ".google.com", "path": "/", "secure": True},
+                {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".google.com", "path": "/", "secure": True},
+                {"name": "NID", "value": "nid-keep", "domain": ".google.com", "path": "/", "secure": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    jar = creq.Cookies()
+    jar.set("__Secure-1PSID", "psid-1", domain=".google.com", path="/", secure=True)
+    jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", path="/", secure=True)
+    jar.set("NID", "nid-keep", domain=".google.com", path="/", secure=True)
+
+    # Unchanged jar returns False without rewriting
+    assert save_google_cookies_json(jar, cookies_file=cookie_file) is False
+
+    # Rotated __Secure-1PSIDTS merges atomically and preserves NID + 0600 perms
+    jar2 = creq.Cookies()
+    jar2.set("__Secure-1PSID", "psid-1", domain=".google.com", path="/", secure=True)
+    jar2.set("__Secure-1PSIDTS", "new-rotated-ts", domain=".google.com", path="/", secure=True)
+    jar2.set("OTHER", "ignored", domain=".example.com", path="/", secure=True)
+    assert save_google_cookies_json(jar2, cookies_file=cookie_file) is True
+    assert (cookie_file.stat().st_mode & 0o777) == 0o600
+
+    saved = {c["name"]: c["value"] for c in json.loads(cookie_file.read_text(encoding="utf-8"))}
+    assert saved["__Secure-1PSIDTS"] == "new-rotated-ts"
+    assert saved["NID"] == "nid-keep"
+    assert "OTHER" not in saved
+
+    # Refuses non-json (.txt) and sqlite DBs
+    txt_file = tmp_path / "cookies.txt"
+    txt_file.write_text(".google.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tv\n", encoding="utf-8")
+    assert save_google_cookies_json(jar2, cookies_file=txt_file) is False
+
+    db_file = tmp_path / "cookies.sqlite"
+    db_file.write_text("", encoding="utf-8")
+    assert save_google_cookies_json(jar2, cookies_db=db_file) is False
+
+    # Refuses saving if __Secure-1PSID would be missing
+    no_psid_file = tmp_path / "empty.json"
+    no_psid_file.write_text("[]", encoding="utf-8")
+    no_psid_jar = creq.Cookies()
+    no_psid_jar.set("NID", "only-nid", domain=".google.com", path="/", secure=True)
+    assert save_google_cookies_json(no_psid_jar, cookies_file=no_psid_file) is False

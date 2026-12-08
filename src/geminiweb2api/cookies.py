@@ -186,6 +186,83 @@ def load_google_cookies(
     return jar
 
 
+def save_google_cookies_json(
+    jar: Any,
+    *,
+    cookies_file: Path | None = None,
+    cookies_db: Path | None = None,
+) -> bool:
+    """Persist rotated `.google.com` cookies from an in-memory jar back to a JSON file."""
+    try:
+        source_type, path = resolve_cookie_source(cookies_file=cookies_file, cookies_db=cookies_db)
+    except FileNotFoundError:
+        return False
+
+    if source_type != "file" or path.suffix.lower() != ".json":
+        return False
+
+    raw_jar = getattr(jar, "jar", None)
+    if raw_jar is None:
+        return False
+
+    live_map: dict[tuple[str, str, str], CookieTuple] = {}
+    for cookie in raw_jar:
+        name = str(getattr(cookie, "name", "") or "")
+        domain = str(getattr(cookie, "domain", "") or "")
+        value = getattr(cookie, "value", None)
+        if not value or not _is_usable_google_cookie(name, domain):
+            continue
+        c_path = str(getattr(cookie, "path", "/") or "/")
+        live_map[(name, domain, c_path)] = (
+            name,
+            str(value),
+            domain,
+            c_path,
+            bool(getattr(cookie, "secure", True)),
+        )
+
+    if not live_map:
+        return False
+
+    existing_tuples = _parse_json_cookies(path.read_text(encoding="utf-8"))
+    existing_map: dict[tuple[str, str, str], CookieTuple] = {
+        (n, d, p or "/"): (n, v, d, p or "/", s) for n, v, d, p, s in existing_tuples
+    }
+
+    merged_map = dict(existing_map)
+    merged_map.update(live_map)
+    if merged_map == existing_map:
+        return False
+
+    if not any(n == "__Secure-1PSID" and v for n, v, *_ in merged_map.values()):
+        return False
+
+    payload = [
+        {"name": n, "value": v, "domain": d, "path": p, "secure": s}
+        for n, v, d, p, s in merged_map.values()
+    ]
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=path.parent,
+            prefix=".cookies-",
+            suffix=".tmp",
+            encoding="utf-8",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        return True
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 _BROWSER_COMM_TOKENS = (
     "firefox",
     "zen",

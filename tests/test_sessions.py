@@ -91,7 +91,16 @@ def test_mcp_server_registers_expected_tools() -> None:
     assert {"gemini_task", "gemini_chat", "gemini_models", "gemini_reset_session"} <= set(by_name)
 
     instructions = mcp.instructions or ""
-    for token in ("carbon", "neon", "4-hydrogen", "auto", "fastest speed", "session_id"):
+    for token in (
+        "carbon",
+        "neon",
+        "4-hydrogen",
+        "auto",
+        "fastest speed",
+        "session_id",
+        "safety filters",
+        "neutral",
+    ):
         assert token in instructions
 
     for tool_name in ("gemini_chat", "gemini_task"):

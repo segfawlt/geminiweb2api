@@ -15,7 +15,7 @@ from typing import Any
 
 from curl_cffi import requests as creq
 
-from geminiweb2api.cookies import load_google_cookies
+from geminiweb2api.cookies import load_google_cookies, save_google_cookies_json
 from geminiweb2api.protocol import (
     IncrementalStreamParser,
     ModelInfo,
@@ -104,6 +104,7 @@ class GeminiWebClient:
         )
 
         self._sessions: dict[SourceKey, creq.AsyncSession] = {}
+        self._session_sources: dict[SourceKey, tuple[Path | None, Path | None]] = {}
         self._accounts: dict[tuple[SourceKey, int], AccountSession] = {}
         self._locks: dict[tuple[SourceKey, int], asyncio.Lock] = {}
         self._semaphores: dict[tuple[SourceKey, int], asyncio.Semaphore] = {}
@@ -132,12 +133,25 @@ class GeminiWebClient:
         async with self._global_lock:
             if reload_cookies and key in self._sessions:
                 old = self._sessions.pop(key)
+                self._session_sources.pop(key, None)
                 await old.close()
             if key not in self._sessions:
                 sess = creq.AsyncSession(impersonate="chrome")
                 sess.cookies = load_google_cookies(cookies_file=c_file, cookies_db=c_db)
                 self._sessions[key] = sess
+                self._session_sources[key] = (c_file, c_db)
             return self._sessions[key]
+
+    def _persist_session_cookies(self, key: SourceKey, sess: creq.AsyncSession) -> bool:
+        c_file, c_db = self._session_sources.get(key, (self.cookies_file, self.cookies_db))
+        try:
+            return save_google_cookies_json(
+                sess.cookies,
+                cookies_file=c_file,
+                cookies_db=c_db,
+            )
+        except Exception:
+            return False
 
     def _account_lock(self, key: SourceKey, account: int) -> asyncio.Lock:
         lock_key = (key, account)
@@ -220,6 +234,8 @@ class GeminiWebClient:
                         final_url=str(page.url),
                     )
                     self._accounts[cache_key] = info
+                    async with self._global_lock:
+                        self._persist_session_cookies(key, session)
                     return info
                 except Exception as exc:
                     last_exc = exc
@@ -411,6 +427,9 @@ class GeminiWebClient:
                     return
                 finally:
                     await resp.aclose()
+                    if resp.status_code == 200:
+                        async with self._global_lock:
+                            self._persist_session_cookies(key, session)
 
     async def generate(
         self,
@@ -488,6 +507,8 @@ class GeminiWebClient:
 
     async def close(self) -> None:
         async with self._global_lock:
-            for sess in self._sessions.values():
+            for key, sess in list(self._sessions.items()):
+                self._persist_session_cookies(key, sess)
                 await sess.close()
             self._sessions.clear()
+            self._session_sources.clear()

@@ -263,3 +263,28 @@ def test_list_accounts_marks_duplicate_fallback_slots(monkeypatch) -> None:
         assert "error" in res[2]
 
     asyncio.run(_run())
+
+
+def test_client_close_persists_rotated_cookies_to_json(tmp_path) -> None:
+    import json as _json
+
+    cookie_file = tmp_path / "cookies.json"
+    cookie_file.write_text(
+        _json.dumps(
+            [
+                {"name": "__Secure-1PSID", "value": "psid-1", "domain": ".google.com", "path": "/", "secure": True},
+                {"name": "__Secure-1PSIDTS", "value": "old-ts", "domain": ".google.com", "path": "/", "secure": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        c = GeminiWebClient(default_account=0, cookies_file=cookie_file)
+        sess = await c._get_session(cookies_file=cookie_file)
+        sess.cookies.set("__Secure-1PSIDTS", "rotated-ts", domain=".google.com", path="/", secure=True)
+        await c.close()
+
+    asyncio.run(_run())
+    saved = {item["name"]: item["value"] for item in _json.loads(cookie_file.read_text(encoding="utf-8"))}
+    assert saved["__Secure-1PSIDTS"] == "rotated-ts"
